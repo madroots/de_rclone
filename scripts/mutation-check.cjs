@@ -295,7 +295,7 @@ const MUTATIONS = [
     },
     {
         name: 'startup-skips-rcd-cleanup', file: 'main.js',
-        old: '    startupLeftovers = rcloneConfig.cleanupStale();', replacement: ''
+        old: '    startupLeftovers = await rcloneConfig.cleanupStale();', replacement: ''
     },
     {
         name: 'journal-reports-live-instances', file: 'lib/journal.js',

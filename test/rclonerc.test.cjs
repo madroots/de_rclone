@@ -199,7 +199,7 @@ test('cleanupStale stops the rcd of a crashed app, and leaves a live instance al
     const [crashedDir, liveDir] = [crashed, live].map(({ spawns }) => path.dirname(spawns[0].args[spawns[0].args.indexOf('--rc-addr') + 1].slice('unix://'.length)));
 
     const me = makeAuthority(t, dir);
-    const result = me.rc.cleanupStale();
+    const result = await me.rc.cleanupStale();
     assert.deepEqual(result.dirs, [crashedDir]);
     assert.deepEqual(result.killed, [crashed.spawns[0].child.pid]);
     await waitExit(crashed.spawns[0].child);
@@ -261,7 +261,7 @@ test('quitting while rcd is still starting leaves no rcd behind', { skip: rclone
     await waitExit(spawns[0].child);
 });
 
-test('cleanupStale leaves a socket directory without owner alone while it is new, and removes an old one', { skip: rcloneSkip }, (t) => {
+test('cleanupStale leaves a socket directory without owner alone while it is new, and removes an old one', { skip: rcloneSkip }, async (t) => {
     const dir = tmpDir(t);
     const { rc, sockets } = makeAuthority(t, dir);
     const young = path.join(sockets, `${SOCKET_DIR_PREFIX}young`);
@@ -271,7 +271,7 @@ test('cleanupStale leaves a socket directory without owner alone while it is new
     const past = (Date.now() - 60000) / 1000;
     fs.utimesSync(old, past, past);
     fs.symlinkSync(old, path.join(sockets, `${SOCKET_DIR_PREFIX}link`));
-    const result = rc.cleanupStale();
+    const result = await rc.cleanupStale();
     assert.deepEqual(result.dirs, [old]);
     assert.ok(fs.existsSync(young), 'another instance may be starting there right now');
     assert.ok(fs.lstatSync(path.join(sockets, `${SOCKET_DIR_PREFIX}link`)).isSymbolicLink(), 'links are never followed or removed');

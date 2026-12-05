@@ -42,9 +42,9 @@ function createWindow() {
 // What the startup cleanup found; the health panel reports it.
 let startupLeftovers = { dirs: [], killed: [] };
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
     // An rclone rcd left behind by a crashed or killed earlier run is stopped here.
-    startupLeftovers = rcloneConfig.cleanupStale();
+    startupLeftovers = await rcloneConfig.cleanupStale();
     createWindow();
 
     app.on('activate', () => {

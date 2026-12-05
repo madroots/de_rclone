@@ -277,7 +277,7 @@ const CRASH_CONFIG = '[foo]\ntype = sftp\nhost = foo.example\nuser = u\n\n[other
 rcloneTest('killed mid-rename: the next start explains it, and either name can be kept', async t => {
     const dir = await crashDuring(t, 'rename', CRASH_CONFIG);
     const app = createApp(t, { dir, config: null });
-    app.startup();
+    await app.startup();
     assert.deepEqual(Object.keys(app.dumpConfig()).sort(), ['bar', 'foo', 'other'], 'the crash left both names');
 
     const report = await app.invoke('get_health');
@@ -297,7 +297,7 @@ rcloneTest('killed mid-rename: the next start explains it, and either name can b
 rcloneTest('killed mid-rename: keeping the old name removes the copy', async t => {
     const dir = await crashDuring(t, 'rename', CRASH_CONFIG);
     const app = createApp(t, { dir, config: null });
-    app.startup();
+    await app.startup();
     const r = (await app.invoke('get_health')).rows.find(x => x.id.startsWith('interrupted:'));
     const result = await app.invoke('resolve_interrupted', { id: r.actions[1].id, action: 'undo_rename' });
     assert.equal(result.success, true, result.message);
@@ -312,7 +312,7 @@ for (const [scenario, title, check] of [
     rcloneTest(`killed mid-${scenario}: the next start explains it with the current state, and it can be dismissed`, async t => {
         const dir = await crashDuring(t, scenario, CRASH_CONFIG);
         const app = createApp(t, { dir, config: null });
-        app.startup();
+        await app.startup();
         assert.deepEqual(Object.keys(app.dumpConfig()).sort(), ['foo', 'other'], 'config is the old one, never partial');
         const r = (await app.invoke('get_health')).rows.find(x => x.id.startsWith('interrupted:'));
         assert.equal(r.title, title);
@@ -328,7 +328,7 @@ for (const [scenario, title, check] of [
 rcloneTest('killed mid-rename: nothing is deleted once the two copies differ', async t => {
     const dir = await crashDuring(t, 'rename', CRASH_CONFIG);
     const app = createApp(t, { dir, config: null });
-    app.startup();
+    await app.startup();
     app.runRclone(['--config', app.configPath, 'config', 'update', 'bar', 'host', 'changed.example']);
     const r = (await app.invoke('get_health')).rows.find(x => x.id.startsWith('interrupted:'));
     assert.deepEqual(plain(r.actions.map(a => a.action)), ['dismiss'], 'no keep-one choice for copies that differ');

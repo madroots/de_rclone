@@ -7,9 +7,9 @@
 const baseTest = require('node:test');
 const assert = require('node:assert/strict');
 // A hung operation must fail the test, never stall the suite.
-const test = (name, fn) => baseTest(name, { timeout: 10000 }, fn);
+const test = (name, fn) => baseTest(name, { timeout: 15000, skip: rcloneSkip }, fn);
 const fs = require('node:fs');
-const { createApp } = require('./helpers/app-harness.cjs');
+const { createApp, rcloneSkip } = require('./helpers/app-harness.cjs');
 
 const deferred = () => {
     let resolve;
@@ -76,10 +76,10 @@ test('a config change in progress blocks other config and crontab changes, then 
     const app = createApp(t);
     const gate = deferred();
     let held = false;
-    app.state.onDump = () => { if (!held) { held = true; return gate.promise; } };
+    app.state.onRc = (method) => { if (method === 'config/delete' && !held) { held = true; return gate.promise; } };
 
     const deleting = app.invoke('delete_remote', { remoteName: 'foo' });
-    await tick(); await tick();
+    while (!held) await tick();
 
     await assert.rejects(app.invoke('add_remote_with_plugin', { pluginName: 'sftp', config: { remote_name: 'other', host: 'h.example', user: 'u' } }), /BUSY.*rclone config/);
     await assert.rejects(app.invoke('update_remote_with_plugin', { remoteName: 'prefixfoo', pluginName: 'sftp', config: { host: 'x.example' } }), /BUSY/);

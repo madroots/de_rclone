@@ -52,7 +52,7 @@
     {
       "name": "key_pem",
       "display_name": "PEM Private Key",
-      "type": "text",
+      "type": "password",
       "required": false,
       "placeholder": "Raw PEM-encoded private key",
       "tooltip": "Raw PEM-encoded private key on a single line"

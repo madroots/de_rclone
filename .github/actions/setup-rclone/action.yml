@@ -1,0 +1,67 @@
+name: Setup rclone
+description: >-
+  Download a pinned official rclone release for linux/amd64, verify its SHA-256
+  and put it first on PATH for the following steps.
+
+inputs:
+  version:
+    description: rclone version without the leading "v", e.g. 1.61.0
+    required: true
+  sha256:
+    description: >-
+      SHA-256 of rclone-v<version>-linux-amd64.zip, as listed in
+      https://downloads.rclone.org/v<version>/SHA256SUMS
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install rclone ${{ inputs.version }}
+      shell: bash
+      env:
+        # Not RCLONE_*: rclone reads those as flag values (RCLONE_VERSION -> --version).
+        WANT_VERSION: ${{ inputs.version }}
+        WANT_SHA256: ${{ inputs.sha256 }}
+      run: |
+        set -euo pipefail
+
+        if [[ ! "$WANT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::setup-rclone: invalid version '$WANT_VERSION' (expected X.Y.Z)"
+          exit 1
+        fi
+        if [[ ! "$WANT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+          echo "::error::setup-rclone: sha256 must be 64 lowercase hex characters"
+          exit 1
+        fi
+        if [[ "$(uname -s)/$(uname -m)" != "Linux/x86_64" ]]; then
+          echo "::error::setup-rclone: only linux/amd64 runners are supported"
+          exit 1
+        fi
+
+        name="rclone-v${WANT_VERSION}-linux-amd64"
+        work="$(mktemp -d "${RUNNER_TEMP}/setup-rclone.XXXXXX")"
+        trap 'rm -rf "$work"' EXIT
+
+        curl --fail --silent --show-error --location \
+          --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 \
+          --output "${work}/${name}.zip" \
+          "https://downloads.rclone.org/v${WANT_VERSION}/${name}.zip"
+
+        if ! echo "${WANT_SHA256}  ${work}/${name}.zip" | sha256sum --check --strict -; then
+          echo "::error::setup-rclone: SHA-256 mismatch for ${name}.zip"
+          exit 1
+        fi
+
+        unzip -q "${work}/${name}.zip" -d "$work"
+        bin_dir="${RUNNER_TEMP}/rclone-${WANT_VERSION}/bin"
+        mkdir -p "$bin_dir"
+        install -m 0755 "${work}/${name}/rclone" "${bin_dir}/rclone"
+
+        reported="$("${bin_dir}/rclone" version)"
+        echo "$reported"
+        if [[ "$(head -n 1 <<<"$reported")" != "rclone v${WANT_VERSION}" ]]; then
+          echo "::error::setup-rclone: installed binary does not report rclone v${WANT_VERSION}"
+          exit 1
+        fi
+
+        echo "$bin_dir" >> "$GITHUB_PATH"

@@ -60,12 +60,27 @@ A robust, retro-styled GUI manager for **Rclone**, styled with the nostalgic CS 
     path. de_rclone never mounts, unmounts or deletes over it.
   - **Unknown**: the state could not be determined (the reason is shown); only
     that remote is affected.
-- If your `rclone.conf` is encrypted, de_rclone says so and refuses to change it
-  (it cannot edit encrypted files yet). Every other change is checked with
-  `rclone` itself before the file is replaced atomically, and is abandoned if the
-  file was modified by someone else in the meantime.
-- Configuration files written by the app are restricted to their owner
-  (`0600`), including previously shared-readable files.
+- rclone itself reads and writes `rclone.conf`: de_rclone talks to a private
+  `rclone rcd` on a unix socket in a directory only you can open, and never parses
+  or writes the file on its own. rclone obscures passwords, keeps encryption, and
+  saves atomically, so a crash leaves either the old or the new file. Passwords
+  you type travel to rclone inside the request, never on a command line.
+- Editing a remote changes only the fields you changed; settings the form does
+  not show (OAuth tokens, `shell_type`, ...) are left exactly as they are. An
+  empty password field keeps the stored password.
+- Renaming a remote is refused while it is mounted or has an auto-mount entry
+  (unmount it and disable auto-mount first). If any step of a rename fails, the
+  original remote is kept exactly as it was.
+- Before every change, a copy of the current config is kept beside it as
+  `rclone.conf.de_rclone.bak` (readable only by you). If rclone cannot read the
+  file as it is on disk (for example after a bad manual edit), nothing is changed.
+- An encrypted `rclone.conf` is unlocked with its password for the current
+  session; the password is never stored, and reaches rclone only through the
+  environment of its processes. Auto-mount is not offered for encrypted configs,
+  because nothing could enter the password at boot.
+- After a change, a config of yours that other users can read is restricted to
+  `0600`, and the app tells you. A config owned by someone else, or on a
+  filesystem without permissions, keeps working; you get a warning instead.
 - Only one operation can change a given remote (or the config, or the crontab) at
   a time. A conflicting request is refused immediately with a message saying what
   is in progress. Mount and unmount cannot be cancelled once started, so their
@@ -76,6 +91,29 @@ A robust, retro-styled GUI manager for **Rclone**, styled with the nostalgic CS 
   boxes: only rclone mounts directly under `~/mnt` and legacy cron lines are
   offered, and only the items you tick are removed. Other mounts (sshfs, NFS,
   ...) are never listed.
+
+### Health check
+
+The **Health** button (also run at startup and on Refresh) lists anything that
+needs attention. All checks only read; a check that fails shows as *unknown* with
+the reason and never hides the others. Fixes act only on the items you tick.
+
+| Finding | Offered fix |
+| :--- | :--- |
+| rclone missing or older than 1.61 (blocking) | Install instructions |
+| `fusermount3`/`fusermount` missing (Mount is disabled) | Install fuse3 |
+| Stale mount | Recover |
+| Something else mounted at a managed path | None; it is never touched |
+| Empty mount directory of a deleted remote | Remove (only empty ones) |
+| Auto-mount entry of a deleted remote | Remove selected entries |
+| Hand-written rclone mount entry for an unknown remote | None; shown only |
+| crontab unavailable | Explanation |
+| Config readable by other users | Restrict to `0600` (if it is yours) |
+| Encrypted config (blocking) | Unlock |
+| Leftovers of the old `~/mnt` setup | Per-item cleanup |
+| An operation cut short by a crash or kill | Shown with the current state; an interrupted rename lets you keep either name |
+
+A helper `rclone rcd` left behind by a crashed run is stopped at the next start.
 
 ---
 
@@ -111,7 +149,10 @@ To take advantage of an update mechanism of Gear Lever and update de_rclone auto
     ./de_rclone-*.AppImage
     ```
 ## Prerequisites
-*   **Rclone**: You must have `rclone` installed on your system.
+*   **Rclone 1.61 or newer**: de_rclone needs `rclone rcd` on a unix socket, which
+    older versions lack. Some distributions ship older packages (Ubuntu 24.04 and
+    Debian 12 have 1.60); install a current rclone from
+    [rclone.org/install](https://rclone.org/install/) in that case.
 *   **FUSE**: Required for mounting drives (usually pre-installed on most distros).
 *   **crontab**: Optional. Needed only for auto-mount; everything else works without it.
 
@@ -125,6 +166,18 @@ npm run check
 npm test
 npm start
 ```
+
+`npm test` runs the config tests against a real `rclone rcd` (rclone 1.61 or
+newer must be on `PATH`; without it those tests are skipped). Every test runs in
+its own temporary directory and refuses to write anywhere else. Further checks:
+
+- `npm run test:fuse`: real FUSE mounts (needs `/dev/fuse`, `fuse3`, rclone).
+- `npm run mutation`: applies known-bad changes to the safety guards and fails if
+  any of them goes unnoticed by the tests.
+
+CI runs on every pull request: tests on the oldest supported (1.61.0) and a
+current rclone, the mutation check, real FUSE mounts, the AppImage build,
+CodeQL and dependency review (plus actionlint when workflows change).
 
 Build an AppImage without publishing a release:
 

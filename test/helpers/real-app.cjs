@@ -193,7 +193,7 @@ function createRealApp(t, { config } = {}) {
         }
     };
     const guardedFs = { ...fs };
-    for (const name of ['writeFileSync', 'mkdirSync', 'rmdirSync', 'rmSync', 'unlinkSync', 'copyFileSync', 'symlinkSync', 'linkSync', 'appendFileSync', 'truncateSync']) {
+    for (const name of ['writeFileSync', 'mkdirSync', 'rmdirSync', 'rmSync', 'unlinkSync', 'copyFileSync', 'symlinkSync', 'linkSync', 'appendFileSync', 'truncateSync', 'mkdtempSync', 'chmodSync']) {
         guardedFs[name] = (p, ...rest) => { guardedPaths(p); return fs[name](p, ...rest); };
     }
     guardedFs.renameSync = (from, to) => { guardedPaths(from, to); return fs.renameSync(from, to); };
@@ -208,7 +208,7 @@ function createRealApp(t, { config } = {}) {
         if (!ALLOWED_TOOLS.has(file)) throw new Error(`TEST ISOLATION: unexpected external command: ${file}`);
         args = args.map(String);
         if (file === 'rclone') {
-            if (args[0] === 'obscure') {
+            if (args[0] === 'version') {
                 // no config involved
             } else {
                 const at = args.indexOf('--config');

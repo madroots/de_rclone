@@ -3,6 +3,7 @@
 
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
     <title>de_rclone</title>
     <link rel="stylesheet" href="cs16.min.css">
     <link rel="stylesheet" href="style.css">
@@ -92,6 +93,8 @@
             <img src="de_rclone_settings.svg" class="settings-icon" id="settings-btn" alt="Settings">
         </div>
 
+        <div class="health-banner" id="health-banner" hidden></div>
+
         <div class="remote-container">
             <div class="remote-table-container">
                 <table id="remote-table">
@@ -119,6 +122,7 @@
                 <button class="cs-btn" id="open-btn" disabled>Open Folder</button>
                 <button class="cs-btn" id="refresh-btn">Refresh</button>
                 <button class="cs-btn" id="test-btn">Test Connection</button>
+                <button class="cs-btn" id="health-btn" title="Startup health check">Health</button>
             </div>
         </div>
 

@@ -238,3 +238,62 @@ select:focus option:checked {
   background-color: var(--bg);
   color: var(--accent);
 }
+/* Health check: blocking problems above the table, details in the panel */
+.health-banner {
+    margin: 0 0 6px;
+    padding: 6px 8px;
+    border: 1px solid var(--border-dark, #292c21);
+    background-color: var(--secondary-bg);
+    color: var(--accent);
+}
+
+.health-banner .cs-btn {
+    margin-left: 8px;
+}
+
+.health-row {
+    margin: 0 0 10px;
+    padding: 6px 8px;
+    border: 1px solid var(--border-dark, #292c21);
+    text-align: left;
+}
+
+.health-row .health-severity {
+    display: inline-block;
+    min-width: 64px;
+    font-weight: bold;
+    text-transform: uppercase;
+    font-size: 0.8em;
+}
+
+.health-row .health-detail {
+    margin: 4px 0;
+    font-size: 0.9em;
+}
+
+.health-row ul {
+    list-style: none;
+    padding: 0;
+    margin: 4px 0;
+    max-height: 110px;
+    overflow-y: auto;
+    font-family: monospace;
+    font-size: 0.85em;
+    word-break: break-all;
+}
+
+.health-row .health-result {
+    font-size: 0.85em;
+    white-space: pre-line;
+}
+
+.health-severity-error { color: #ff4040; }
+.health-severity-warning { color: var(--accent); }
+.health-severity-unknown { color: var(--text-3, #a0a0a0); }
+.health-severity-info { color: var(--text); }
+
+/* Context menu items (hover state used to be inline handlers; the CSP forbids those) */
+.context-menu-item:hover {
+    background-color: var(--secondary-accent) !important;
+    color: black !important;
+}

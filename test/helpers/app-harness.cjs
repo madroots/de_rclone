@@ -1,26 +1,49 @@
 'use strict';
 
 // Runs the real main.js inside a vm with faithful fakes for everything outside
-// the process: the kernel mount table, crontab, fusermount/umount, rclone.
+// the process: the kernel mount table, crontab, fusermount/umount, and the rclone
+// commands that touch the network or the kernel (mount, lsf).
+//
+// Config reads and writes go through a REAL `rclone rcd` (issue #6): rclone is the
+// config authority, so faking it would test nothing. Tests that need it skip when
+// rclone is missing or older than the app's minimum (see `rcloneSkip`). The real
+// rclone runs with HOME / XDG_* inside the test directory, no RCLONE_* variables
+// from the developer's environment, and an explicit --config in the test directory.
 //
 // ISOLATION: every filesystem write main.js (or the lib modules it injects `fs`
 // into) performs is checked against the test's temp root and throws otherwise,
 // so a test that forgets a config path can never touch the developer's real
-// ~/.config/rclone/rclone.conf.
+// ~/.config/rclone/rclone.conf. Real rclone processes are only ever started with
+// a --config inside the temp root.
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
+const http = require('node:http');
+const childProcess = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { createRequire } = require('node:module');
-const { createFakeRclone } = require('./fake-rclone.cjs');
+const { parseRcloneVersion, versionAtLeast, MIN_RCLONE_VERSION } = require('../../lib/rclonerc');
 
 const root = path.resolve(__dirname, '..', '..');
 const source = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
 const appRequire = createRequire(path.join(root, 'main.js'));
 
-const DEFAULT_CONFIG = '[foo]\ntype = sftp\npass = stored-secret\n\n[prefixfoo]\ntype = sftp\npass = keep-secret\n';
+const DEFAULT_CONFIG = '[foo]\ntype = sftp\nhost = foo.example\npass = stored-secret\n\n[prefixfoo]\ntype = sftp\nhost = prefix.example\npass = keep-secret\n';
+
+// Why config tests are skipped on this machine, or false when real rclone is usable.
+const rcloneSkip = (() => {
+    try {
+        const out = childProcess.execFileSync('rclone', ['version'], { encoding: 'utf8', env: { PATH: process.env.PATH }, timeout: 10000 });
+        const version = parseRcloneVersion(out);
+        if (!version) return 'cannot read the rclone version';
+        if (!versionAtLeast(version, MIN_RCLONE_VERSION)) return `rclone v${version.join('.')} is older than v${MIN_RCLONE_VERSION.join('.')}`;
+        return false;
+    } catch (e) {
+        return `rclone not usable: ${e.code || e.message}`;
+    }
+})();
 
 // The kernel escapes these four characters in mountinfo fields (proc(5)).
 const escapeMountinfo = (value) => value
@@ -35,15 +58,41 @@ const CRON_MESSAGES = {
     denied: (user) => `You (${user}) are not allowed to use this program (crontab)\nSee crontab(1) for more information\n`
 };
 
-function createApp(t, { config = DEFAULT_CONFIG } = {}) {
-    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'de-rclone-test-')));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+// The developer's own rclone settings must never reach a test rclone.
+function isolatedEnv(dir, runtimeDir) {
+    const env = {};
+    for (const [key, value] of Object.entries(process.env)) {
+        if (!key.startsWith('RCLONE_')) env[key] = value;
+    }
+    return {
+        ...env,
+        HOME: dir,
+        XDG_RUNTIME_DIR: runtimeDir,
+        XDG_CONFIG_HOME: path.join(dir, 'xdg-config'),
+        XDG_CACHE_HOME: path.join(dir, 'xdg-cache'),
+        XDG_STATE_HOME: path.join(dir, 'xdg-state')
+    };
+}
+
+// Options: `config` (null = leave the config alone), `dir` (reuse an existing test
+// directory, e.g. to start the app again after a crash; it is not removed), and
+// `env` (extra environment, e.g. a PATH with fake tools).
+function createApp(t, { config = DEFAULT_CONFIG, dir: existingDir = null, env: extraEnv = {} } = {}) {
+    const dir = existingDir || fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'de-rclone-test-')));
+    const realChildren = [];
+    t.after(() => {
+        // Stop the app's rclone rcd (as on quit) and anything else real it started.
+        const quit = appEvents.get('will-quit');
+        if (quit) quit();
+        for (const child of realChildren) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        if (!existingDir) fs.rmSync(dir, { recursive: true, force: true });
+    });
     const runtimeDir = path.join(dir, 'runtime');
     fs.mkdirSync(runtimeDir, { recursive: true });
     const configPath = path.join(dir, 'config', 'rclone.conf');
-    fs.mkdirSync(path.dirname(configPath));
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
     if (config !== null) fs.writeFileSync(configPath, config);
-
+    const env = { ...isolatedEnv(dir, runtimeDir), ...extraEnv };
     const state = {
         // null = the user has no crontab at all; a string = installed table.
         cron: '',
@@ -62,7 +111,11 @@ function createApp(t, { config = DEFAULT_CONFIG } = {}) {
         lsfBehavior: 'ok',        // ok | fail | hang
         killed: [],               // signals sent to hung lsf children
         quitCalls: 0,
-        calls: []
+        calls: [],
+        spawnEnvs: [],            // env passed to each fake spawn (rclone mount)
+        realCalls: [],            // real rclone invocations (rcd, version, config dump)
+        rcCalls: [],              // every rc request: { method, params }
+        onRc: null                // (method, params) => maybe a promise; a rejection fails the request
     };
     const mountDir = (name) => path.join(runtimeDir, 'rclone-mounts', name);
 
@@ -77,8 +130,14 @@ function createApp(t, { config = DEFAULT_CONFIG } = {}) {
     };
     const guardWrites = (real) => {
         const wrapped = { ...real };
-        for (const name of ['writeFileSync', 'mkdirSync', 'rmdirSync', 'rmSync', 'unlinkSync', 'copyFileSync', 'symlinkSync', 'linkSync', 'appendFileSync', 'truncateSync']) {
-            wrapped[name] = (p, ...rest) => { guardedPaths(p); return real[name](p, ...rest); };
+        for (const name of ['writeFileSync', 'mkdirSync', 'rmdirSync', 'rmSync', 'unlinkSync', 'copyFileSync', 'symlinkSync', 'linkSync', 'appendFileSync', 'truncateSync', 'mkdtempSync', 'chmodSync', 'fchmodSync']) {
+            wrapped[name] = (p, ...rest) => {
+                guardedPaths(p);
+                // state.fsFault(name, path) may return an error to inject (EPERM on chmod, ...).
+                const fault = state.fsFault && state.fsFault(name, String(p));
+                if (fault) throw fault;
+                return real[name](p, ...rest);
+            };
         }
         wrapped.renameSync = (from, to) => { guardedPaths(from, to); return real.renameSync(from, to); };
         wrapped.openSync = (p, flags, ...rest) => {
@@ -125,7 +184,19 @@ function createApp(t, { config = DEFAULT_CONFIG } = {}) {
         return lines.join('\n') + '\n';
     }
 
-    const fakeDump = createFakeRclone({ fsImpl: guardedFs });
+    // Real rclone, only ever with a config inside the test directory.
+    const assertConfigInside = (args) => {
+        const i = args.indexOf('--config');
+        if (i === -1) throw new Error(`TEST ISOLATION: rclone without --config: ${args.join(' ')}`);
+        guardedPaths(args[i + 1]);
+    };
+    // Only the password of an unlocked config may pass from the app's env to rclone.
+    const pickRclonePass = (appEnv) => (appEnv && appEnv.RCLONE_CONFIG_PASS !== undefined ? { RCLONE_CONFIG_PASS: appEnv.RCLONE_CONFIG_PASS } : {});
+    function realExecFile(file, args, options, callback) {
+        if (args[0] !== 'version') assertConfigInside(args);
+        state.realCalls.push([file, ...args]);
+        return childProcess.execFile(file, args, { ...options, env: { ...env, ...pickRclonePass(options.env) } }, callback);
+    }
 
     function cronRead() {
         if (state.cronMode === 'missing') return { error: noSuchTool('crontab') };
@@ -136,7 +207,10 @@ function createApp(t, { config = DEFAULT_CONFIG } = {}) {
     }
 
     function execFile(file, args, options, callback) {
-        if (typeof options === 'function') callback = options;
+        if (typeof options === 'function') { callback = options; options = {}; }
+        if (file === 'rclone' && (args[0] === 'version' || args.includes('config'))) {
+            return realExecFile(file, args, options, callback);
+        }
         state.calls.push([file, ...args]);
         const done = (error, stdout = '', stderr = '') => queueMicrotask(() => callback(error, stdout, stderr));
         const child = { stdin: null };
@@ -180,16 +254,6 @@ function createApp(t, { config = DEFAULT_CONFIG } = {}) {
             if (entry !== undefined && !state.keepMountedAfterUnmount) state.mounts.delete(entry);
             if (!state.keepMountedAfterUnmount) state.foreignMounts = state.foreignMounts.filter(m => m.mountPoint !== target);
             done(null);
-        } else if (file === 'rclone' && args[0] === 'obscure') {
-            done(null, `obscured:${args[1]}\n`);
-        } else if (file === 'rclone' && args.includes('config')) {
-            // onDump may return a promise: tests use it to hold a config write open.
-            Promise.resolve(state.onDump ? state.onDump(args) : undefined)
-                .then(() => fakeDump(args, options))
-                .then(
-                    (r) => callback(null, r.stdout, r.stderr),
-                    (e) => callback(e.error || e, e.stdout || '', e.stderr || '')
-                );
         } else if (file === 'rclone' && args[0] === 'lsf') {
             // lsfBehavior: 'ok' | 'fail' | 'hang' (until the child is killed, like a stuck network)
             if (state.lsfBehavior === 'hang') {
@@ -208,8 +272,16 @@ function createApp(t, { config = DEFAULT_CONFIG } = {}) {
         return child;
     }
 
-    function spawn(file, args) {
+    function spawn(file, args, options = {}) {
+        if (file === 'rclone' && args[0] === 'rcd') {
+            assertConfigInside(args);
+            state.realCalls.push([file, ...args]);
+            const child = childProcess.spawn(file, args, { ...options, env: { ...env, ...pickRclonePass(options.env) } });
+            realChildren.push(child);
+            return child;
+        }
         state.calls.push([file, ...args]);
+        state.spawnEnvs.push(options.env || null);
         const child = new EventEmitter();
         child.stderr = Object.assign(new EventEmitter(), { destroy() {} });
         child.unref = () => {};
@@ -229,27 +301,65 @@ function createApp(t, { config = DEFAULT_CONFIG } = {}) {
         return child;
     }
 
+    // Every rc request is recorded, and a test can hold or fail one (state.onRc).
+    const httpHooked = {
+        request(options, callback) {
+            const req = http.request(options, callback);
+            const end = req.end.bind(req);
+            req.end = (body) => {
+                const method = String(options.path).replace(/^\//, '');
+                const params = body ? JSON.parse(body) : {};
+                state.rcCalls.push({ method, params });
+                Promise.resolve()
+                    .then(() => (state.onRc ? state.onRc(method, params) : undefined))
+                    .then(() => end(body), (e) => req.destroy(e));
+                return req;
+            };
+            return req;
+        }
+    };
+
     const handlers = new Map();
     const appEvents = new Map();
+    let onReady = null;
+    class BrowserWindow {
+        static getAllWindows() { return []; }
+        constructor() { this.webContents = { on() {}, setWindowOpenHandler() {} }; }
+        setMenu() {}
+        loadFile() {}
+    }
     vm.runInNewContext(source, {
         require(name) {
             if (name === 'electron') return {
-                app: { whenReady: () => ({ then() {} }), on: (event, fn) => appEvents.set(event, fn), quit() { state.quitCalls++; } },
-                ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) }
+                app: { whenReady: () => ({ then(fn) { onReady = fn; } }), on: (event, fn) => appEvents.set(event, fn), quit() { state.quitCalls++; } },
+                ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+                BrowserWindow
             };
             if (name === 'child_process') return { execFile, spawn };
             if (name === 'fs') return guardedFs;
+            if (name === 'http') return httpHooked;
             if (name === 'os') return { ...os, homedir: () => dir, tmpdir: () => dir };
             return appRequire(name);
         },
         __dirname: root,
-        process: { ...process, env: { ...process.env, HOME: dir, XDG_RUNTIME_DIR: runtimeDir } },
+        process: { ...process, env },
         console, setInterval, clearInterval, setTimeout, clearTimeout
     }, { filename: path.join(root, 'main.js') });
 
+    // What real rclone sees in the config (the authority), with an optional password.
+    const dumpConfig = ({ password } = {}) => JSON.parse(childProcess.execFileSync('rclone', ['--config', configPath, '--ask-password=false', 'config', 'dump'], {
+        encoding: 'utf8', env: { ...env, ...(password === undefined ? {} : { RCLONE_CONFIG_PASS: password }) }, timeout: 20000
+    }));
+    // Runs real rclone in the isolated environment (e.g. to encrypt the test config).
+    const runRclone = (args, options = {}) => childProcess.execFileSync('rclone', args, { encoding: 'utf8', env, timeout: 20000, ...options });
+
     return {
-        dir, state, configPath, mountDir,
+        dir, state, configPath, mountDir, env, dumpConfig, runRclone,
         readConfig: () => fs.readFileSync(configPath, 'utf8'),
+        // The app's rclone rcd processes started so far.
+        rcdProcesses: () => realChildren.filter(child => child.spawnargs.includes('rcd')),
+        // Runs what the app does once Electron is ready (startup cleanup, window).
+        startup: () => onReady(),
         invoke: (name, options = {}) => handlers.get(name)(null, { configPathOpt: configPath, ...options }),
         // For handlers whose argument is the data itself (not an options object).
         invokeRaw: (name, data) => handlers.get(name)(null, data),
@@ -260,8 +370,10 @@ function createApp(t, { config = DEFAULT_CONFIG } = {}) {
             state.mounts.set(name, { stale });
         },
         calls: (file) => state.calls.filter(call => call[0] === file),
+        // Every external command, fake or real, for argv assertions.
+        allCalls: () => [...state.calls, ...state.realCalls],
         cronWrites: () => state.calls.filter(call => call[0] === 'crontab' && call[1] === '-')
     };
 }
 
-module.exports = { createApp, DEFAULT_CONFIG, CRON_MESSAGES };
+module.exports = { createApp, DEFAULT_CONFIG, CRON_MESSAGES, rcloneSkip };

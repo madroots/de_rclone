@@ -1,13 +1,15 @@
 'use strict';
 
 // Integration tests: the real main.js handlers against faithful fakes of the
-// kernel mount table, crontab, fusermount and rclone (see helpers/app-harness).
+// kernel mount table, crontab and fusermount, and a real `rclone rcd` for the
+// config (see helpers/app-harness). Without a usable rclone the suite is skipped.
 
-const test = require('node:test');
+const baseTest = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { createApp } = require('./helpers/app-harness.cjs');
+const { createApp, rcloneSkip } = require('./helpers/app-harness.cjs');
+const test = (name, fn) => baseTest(name, { skip: rcloneSkip }, fn);
 
 const fooCron = "@reboot rclone mount 'foo:' '/managed/foo' --daemon # Added by de_rclone: foo\n";
 const unrelatedCron = '# keep this comment about rclone mount foo:\n' +
@@ -172,7 +174,7 @@ test('deletion unmounts only the target, removes its cron and directory, and pre
     assert.equal(app.state.mounts.has('prefixfoo'), true);
     assert.equal(fs.existsSync(app.mountDir('foo')), false);
     assert.equal(app.state.cron, unrelatedCron);
-    assert.equal(app.readConfig(), '[prefixfoo]\ntype = sftp\npass = keep-secret\n');
+    assert.deepEqual(app.dumpConfig(), { prefixfoo: { type: 'sftp', host: 'prefix.example', pass: 'keep-secret' } });
 });
 
 test('delete keeps config, cron and mount when every unmount tool fails', async t => {
@@ -265,7 +267,7 @@ test('unmount with no usable tool says so instead of pretending', async t => {
     assert.equal(app.state.mounts.has('foo'), true);
 });
 
-test('config create, update and delete force mode 0600 with permissive umask', async t => {
+test('config create, update and delete leave the file 0600 with permissive umask; secrets are stored obscured', async t => {
     const app = createApp(t, { config: null });
     const oldUmask = process.umask(0);
     t.after(() => process.umask(oldUmask));
@@ -273,7 +275,9 @@ test('config create, update and delete force mode 0600 with permissive umask', a
     const config = { remote_name: 'foo', host: 'host.example', user: 'alice', pass: 'secret' };
     assert.equal((await app.invoke('add_remote_with_plugin', { pluginName: 'sftp', config })).success, true);
     assert.equal(mode(), 0o600);
-    assert.match(app.readConfig(), /pass = obscured:secret/);
+    const stored = app.dumpConfig().foo.pass;
+    assert.notEqual(stored, 'secret', 'never stored in plain text');
+    assert.equal(app.runRclone(['reveal', '--', stored]).trim(), 'secret');
     fs.chmodSync(app.configPath, 0o666);
     assert.equal((await app.invoke('add_remote_with_plugin', { pluginName: 'sftp', config: { ...config, remote_name: 'second' } })).success, true);
     assert.equal(mode(), 0o600);
@@ -296,7 +300,7 @@ for (const name of ['name with spaces', "team's remote"]) {
         const result = await app.invoke('delete_remote', { remoteName: name });
         assert.equal(result.success, true, result.message);
         assert.equal(app.state.cron, unrelatedCron);
-        assert.equal(app.readConfig(), '');
+        assert.deepEqual(app.dumpConfig(), {});
         assert.equal(fs.existsSync(app.mountDir(name)), false);
     });
 }
@@ -361,7 +365,7 @@ test('crontab is only ever read with -l and written through stdin, never through
     assert.equal((await app.invoke('remove_from_cron', { remoteName: 'foo' })).success, true);
     assert.ok(app.cronWrites().length >= 2);
     for (const [, ...args] of app.calls('crontab')) assert.ok(args.length === 1 && (args[0] === '-l' || args[0] === '-'), `unexpected crontab args ${args}`);
-    assert.deepEqual(fs.readdirSync(app.dir).sort(), ['config', 'runtime'], 'no temp files left in the temp dir');
+    assert.deepEqual(fs.readdirSync(app.dir).filter(name => !name.startsWith('xdg-')).sort(), ['config', 'runtime'], 'no temp files left in the temp dir');
 });
 
 test('a denied crontab degrades the Cron column and nothing else', async t => {
@@ -532,7 +536,7 @@ for (const mode of ['denied', 'missing']) {
         assert.equal(result.success, true, result.message);
         assert.match(result.message, /unavailable.*manually/);
         assert.equal(app.state.mounts.size, 0);
-        assert.equal(app.readConfig(), '[prefixfoo]\ntype = sftp\npass = keep-secret\n');
+        assert.deepEqual(app.dumpConfig(), { prefixfoo: { type: 'sftp', host: 'prefix.example', pass: 'keep-secret' } });
         assert.equal(app.cronWrites().length, 0);
     });
 }
@@ -694,30 +698,44 @@ test('an encrypted config is explained, never listed as empty, and never modifie
     assert.deepEqual(fs.readdirSync(path.dirname(app.configPath)), ['rclone.conf'], 'no temp files');
 });
 
-test('a config edited by someone else mid-operation is not overwritten', async t => {
+test('a config edited by someone else mid-operation keeps their change: rclone re-reads before saving', async t => {
     const app = createApp(t);
     const intruder = '\n[intruder]\ntype = alias\nremote = /tmp\n';
-    let fired = false;
-    app.state.onDump = () => {
-        if (fired) return;
-        fired = true;
-        fs.appendFileSync(app.configPath, intruder);
+    app.state.onRc = (method) => {
+        if (method === 'config/delete') fs.appendFileSync(app.configPath, intruder);
     };
     const result = await app.invoke('delete_remote', { remoteName: 'foo' });
-    assert.equal(result.success, false);
-    assert.equal(result.code, 'CONFIG_CHANGED');
-    assert.match(app.readConfig(), /\[foo\]/);
-    assert.match(app.readConfig(), /\[intruder\]/);
-    assert.deepEqual(fs.readdirSync(path.dirname(app.configPath)), ['rclone.conf'], 'no temp files');
+    assert.equal(result.success, true, result.message);
+    assert.deepEqual(Object.keys(app.dumpConfig()).sort(), ['intruder', 'prefixfoo']);
 });
 
-test('every config write is validated by rclone before it replaces the file', async t => {
+test('a config that rclone cannot parse on disk is never written, and nothing else is changed first', async t => {
     const app = createApp(t);
+    app.mount('foo');
+    app.state.cron = fooCron;
+    await app.invoke('get_remotes'); // the daemon now holds the good copy in memory
+    fs.appendFileSync(app.configPath, '[late]\ntype = alias\nthis line is broken\n');
+    const before = app.readConfig();
+    const result = await app.invoke('delete_remote', { remoteName: 'foo' });
+    assert.equal(result.success, false);
+    assert.equal(result.code, 'CONFIG_INVALID');
+    assert.equal(app.readConfig(), before, 'bytes unchanged, the other writer\'s lines kept');
+    assert.equal(app.state.mounts.has('foo'), true, 'not unmounted');
+    assert.equal(app.state.cron, fooCron, 'crontab untouched');
+    await assert.rejects(app.invoke('get_remotes'), /CONFIG_INVALID.*this line is broken/, 'the stale in-memory copy is never listed');
+});
+
+test('every config change checks the file with rclone first and keeps a 0600 byte copy of the previous version', async t => {
+    const app = createApp(t);
+    const before = app.readConfig();
     assert.equal((await app.invoke('add_remote_with_plugin', sftp('newone'))).success, true);
-    const dumps = app.calls('rclone').filter(call => call.includes('dump'));
-    assert.ok(dumps.length >= 2, 'old and new content are both dumped by rclone');
-    for (const call of dumps) assert.ok(call.includes('--ask-password=false') && call.includes('--config'));
-    assert.deepEqual(fs.readdirSync(path.dirname(app.configPath)), ['rclone.conf']);
+    const checks = app.state.realCalls.filter(call => call.includes('dump'));
+    assert.ok(checks.length >= 1, 'rclone parsed the file on disk before the change');
+    for (const call of checks) assert.ok(call.includes('--ask-password=false') && call.includes('--config'));
+    const backup = `${app.configPath}.de_rclone.bak`;
+    assert.equal(fs.readFileSync(backup, 'utf8'), before);
+    assert.equal(fs.statSync(backup).mode & 0o777, 0o600);
+    assert.deepEqual(fs.readdirSync(path.dirname(app.configPath)).sort(), ['rclone.conf', 'rclone.conf.de_rclone.bak']);
 });
 
 // --- harness guard ----------------------------------------------------------

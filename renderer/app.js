@@ -1,9 +1,11 @@
 // de_rclone - Tauri v2 API Interface
+import { codeOf, explain } from './errors.js';
+
 // Global variables for Tauri functions
 let invoke, dialog;
 
 // DOM elements
-let remoteTableBody, mountBtn, unmountBtn, openBtn, refreshBtn, testBtn, addRemoteBtn, configPathBtn, statusText, settingsBtn;
+let remoteTableBody, mountBtn, unmountBtn, openBtn, refreshBtn, testBtn, addRemoteBtn, configPathBtn, statusText, settingsBtn, healthBtn;
 
 // Currently selected remote
 let selectedRemote = null;
@@ -21,6 +23,18 @@ function cleanIpcError(error) {
 
 function stripErrorCode(message) {
   return message.replace(/^[A-Z][A-Z_]+: /, '');
+}
+
+// A failed IPC call (a `{ success: false, code, message }` result or a thrown
+// error) as plain text: the backend's message, then what to do about it.
+function failureText(resultOrError, fallbackTitle = 'Error') {
+  const { title, message, hint } = explain(resultOrError, fallbackTitle);
+  return { title, text: hint ? `${message}\n\n${hint}` : message };
+}
+
+function showFailure(resultOrError, fallbackTitle = 'Error') {
+  const { title, text } = failureText(resultOrError, fallbackTitle);
+  return showGeneralModal(escapeHtml(title), escapeHtml(text).replace(/\n/g, '<br>'));
 }
 
 // Remove a remote that this session just created. The backend only accepts
@@ -103,6 +117,7 @@ document.addEventListener('DOMContentLoaded', () => {
   addRemoteBtn = document.getElementById('add-remote-btn');
   statusText = document.getElementById('status-text');
   settingsBtn = document.getElementById('settings-btn');
+  healthBtn = document.getElementById('health-btn');
 
   // Set up event listeners with debugging
   setupEventListeners();
@@ -119,14 +134,18 @@ document.addEventListener('DOMContentLoaded', () => {
             <p style="font-weight: bold; margin-bottom: 10px;">de_rclone manager v${version}</p>
             <p style="margin-bottom: 15px;">A robust Rclone GUI manager built with Electron.</p>
             <p>
-              <a href="#" onclick="window.api.shell.openExternal('https://github.com/madroots/de_rclone')" style="color: var(--accent); text-decoration: none;">GitHub Repository</a>
+              <a href="#" class="external-link" data-url="https://github.com/madroots/de_rclone" style="color: var(--accent); text-decoration: none;">GitHub Repository</a>
             </p>
             <p>
-              <a href="#" onclick="window.api.shell.openExternal('https://github.com/ekmas/cs16.css')" style="color: var(--accent); text-decoration: none;">CS 1.6 CSS Framework</a>
+              <a href="#" class="external-link" data-url="https://github.com/ekmas/cs16.css" style="color: var(--accent); text-decoration: none;">CS 1.6 CSS Framework</a>
             </p>
           </div>
         `;
-        showGeneralModal('About de_rclone', aboutContent);
+        const about = showGeneralModal('About de_rclone', aboutContent);
+        about.querySelectorAll('.external-link').forEach(link => link.addEventListener('click', (e) => {
+          e.preventDefault();
+          window.api.shell.openExternal(link.dataset.url);
+        }));
       });
     }
   }).catch(e => console.error("Failed to load version", e));
@@ -137,8 +156,9 @@ document.addEventListener('DOMContentLoaded', () => {
     showStatus(`Failed to load remotes: ${error.message}`, 'error');
   });
 
-  // Check for legacy mounts and crons after a short delay
-  setTimeout(checkLegacyState, 1000);
+  // Startup health check: blocking problems go to the banner, an interrupted
+  // operation opens the panel, and leftovers of the old setup open their dialog.
+  setTimeout(() => runHealthCheck({ startup: true }), 500);
 });
 
 async function checkLegacyState() {
@@ -312,6 +332,7 @@ function setupEventListeners() {
     refreshBtn.addEventListener('click', () => {
       console.log("Refresh button clicked");
       loadRemotes();
+      runHealthCheck();
     });
   }
 
@@ -326,6 +347,13 @@ function setupEventListeners() {
     addRemoteBtn.addEventListener('click', () => {
       console.log("Add Remote button clicked");
       addRemote();
+    });
+  }
+
+  if (healthBtn) {
+    healthBtn.addEventListener('click', async () => {
+      await runHealthCheck({ refreshPanel: false });
+      showHealthPanel();
     });
   }
 
@@ -379,17 +407,23 @@ async function loadRemotes() {
     selectedRemote = null;
     updateButtonStates(null);
 
-    if (errorMessage.includes('rclone.conf not found')) {
+    const code = codeOf(error);
+    if (code === 'CONFIG_MISSING') {
       const text = 'rclone.conf not found. Select it from settings or add a new remote to create it.';
       showStatus(text, 'warning', false); // Yellow and doesn't auto-reset
       defaultStatusMessage = text; // Keep this as the persistent message
-    } else if (errorMessage.startsWith('CONFIG_ENCRYPTED:')) {
-      const text = stripErrorCode(errorMessage);
+    } else if (code === 'CONFIG_ENCRYPTED' || code === 'CONFIG_LOCKED') {
+      const text = code === 'CONFIG_LOCKED'
+        ? `${explain(error).message} Unlock it with the right password.`
+        : 'The rclone config is encrypted. Unlock it to list your remotes.';
       showStatus(text, 'warning', false);
       defaultStatusMessage = text;
+      showUnlockDialog();
     } else {
-      defaultStatusMessage = 'Ready';
-      showStatus(`Error loading remotes: ${stripErrorCode(errorMessage)}`, 'error');
+      const { message, hint } = explain(error);
+      const text = `Error loading remotes: ${message}${hint ? ` ${hint}` : ''}`;
+      defaultStatusMessage = text;
+      showStatus(text, 'error', false);
     }
   }
 }
@@ -539,7 +573,10 @@ function updateButtonStates(remote) {
   // Only enable buttons if a remote is selected
   if (remote) {
     const state = remote.mount_state || (remote.mounted === 'Yes' ? 'mounted' : 'unmounted');
-    if (mountBtn) mountBtn.disabled = state !== 'unmounted';
+    if (mountBtn) {
+      mountBtn.disabled = state !== 'unmounted' || mountToolsMissing;
+      mountBtn.title = mountToolsMissing ? 'fusermount is missing: install fuse3 (see Health)' : '';
+    }
     if (unmountBtn) {
       unmountBtn.disabled = state !== 'mounted' && state !== 'stale';
       unmountBtn.textContent = state === 'stale' ? 'Recover' : 'Unmount';
@@ -640,8 +677,8 @@ async function mountSelected() {
       updateProgressModal(modal, 'Mount Successful', message, 'OK', 'mount-success');
     } else {
       // Check if it's an error with undefined message
-      const errorMsg = message && message !== 'undefined' ? message : `Mount operation failed for remote: ${remoteName}`;
-      updateProgressModal(modal, 'Mount Failed', errorMsg, 'OK', 'mount-error');
+      const failure = result?.message ? failureText(result, 'Mount Failed') : { title: 'Mount Failed', text: `Mount operation failed for remote: ${remoteName}` };
+      updateProgressModal(modal, failure.title, failure.text, 'OK', 'mount-error');
     }
   } catch (error) {
     // Check if the operation was cancelled
@@ -725,8 +762,8 @@ async function unmountSelected() {
       updateProgressModal(modal, 'Unmount Successful', message, 'OK', 'unmount-success');
     } else {
       // Check if it's an error with undefined message
-      const errorMsg = message && message !== 'undefined' ? message : `Unmount operation failed for remote: ${remoteName}`;
-      updateProgressModal(modal, 'Unmount Failed', errorMsg, 'OK', 'unmount-error');
+      const failure = result?.message ? failureText(result, 'Unmount Failed') : { title: 'Unmount Failed', text: `Unmount operation failed for remote: ${remoteName}` };
+      updateProgressModal(modal, failure.title, failure.text, 'OK', 'unmount-error');
     }
   } catch (error) {
     // Check if the operation was cancelled
@@ -777,7 +814,7 @@ async function openSelected() {
   } catch (error) {
     console.error('Error opening folder:', error);
     showStatus(`Error opening folder: ${error.message}`, 'error'); // Errors don't auto-reset
-    showGeneralModal('Error', `Error opening folder: ${error.message}`);
+    showFailure(error, 'Cannot open folder');
   }
 }
 
@@ -874,9 +911,10 @@ function showProgressDialog(message, cancelText, remoteName, operationType) {
   modal.className = 'progress-modal';
 
   // Determine the appropriate message based on operation type
-  let operationMessage = message;
+  // Remote names come from rclone.conf: always escaped before going into HTML.
+  let operationMessage = escapeHtml(message);
   if (operationType === 'test') {
-    operationMessage = `Establishing network connection to ${remoteName}...`;
+    operationMessage = `Establishing network connection to ${escapeHtml(remoteName)}...`;
   }
 
   // Mount and unmount cannot be cancelled once started (rclone has forked its
@@ -894,7 +932,7 @@ function showProgressDialog(message, cancelText, remoteName, operationType) {
           <div class="cs-progress-bar" style="flex: 1;">
             <div class="bars" style="width: 1%"></div>
           </div>
-          <button class="cs-btn progress-cancel-btn" ${locked ? 'disabled' : ''}>${cancelText}</button>
+          <button class="cs-btn progress-cancel-btn" ${locked ? 'disabled' : ''}>${escapeHtml(cancelText)}</button>
         </div>
       </div>
     </div>
@@ -938,6 +976,7 @@ function updateProgressModal(modal, title, message, buttonText, resultType) {
 
   titleElement.textContent = title;
   messageElement.textContent = message;
+  messageElement.style.whiteSpace = 'pre-line';
   cancelButton.textContent = buttonText;
   cancelButton.disabled = false;
 
@@ -1049,7 +1088,7 @@ async function openSettings() {
         <div style="margin: 10px 0;">
           <label class="cs-input__label">Config Path:</label>
           <div style="display: flex; gap: 4px; align-items: center;">
-            <input type="text" id="config-path" class="cs-input" style="flex: 1; margin: 4px 0;" value="${localStorage.getItem('rcloneConfigPath') || ''}" placeholder="~/.config/rclone/rclone.conf">
+            <input type="text" id="config-path" class="cs-input" style="flex: 1; margin: 4px 0;" value="${escapeHtml(localStorage.getItem('rcloneConfigPath') || '')}" placeholder="~/.config/rclone/rclone.conf">
             <button class="cs-btn" id="browse-config-btn" style="white-space: nowrap;">Browse...</button>
           </div>
         </div>
@@ -1094,6 +1133,7 @@ async function openSettings() {
     modal.remove();
 
     // Reload remotes after updating config path
+    runHealthCheck();
     loadRemotes().catch(error => {
       console.error('Failed to reload remotes after config path update:', error);
       showStatus(`Failed to reload remotes: ${error.message || error}`, 'error');
@@ -1307,7 +1347,7 @@ async function addRemote() {
         });
 
         if (!result.success) {
-          showGeneralModal('Failed to add remote', result.message);
+          showFailure(result, 'Failed to add remote');
           return;
         }
 
@@ -1337,7 +1377,7 @@ async function addRemote() {
         }
 
         if (testResult.success) {
-          showGeneralModal('Success', `Remote added and connection tested successfully!\n${testResult.message}`);
+          showGeneralModal('Success', `Remote added and connection tested successfully!<br>${escapeHtml(testResult.message)}<br>${escapeHtml(result.message)}`);
           document.getElementById('add-remote-modal')?.remove();
           await loadRemotes(); // Refresh the list
           return;
@@ -1351,7 +1391,7 @@ async function addRemote() {
         );
 
         if (shouldSaveAnyway) {
-          showGeneralModal('Remote Saved', `Remote added with connection test failure.\n${testResult.message}`);
+          showGeneralModal('Remote Saved', `Remote added with connection test failure.<br>${escapeHtml(testResult.message)}`);
           document.getElementById('add-remote-modal')?.remove();
           await loadRemotes(); // Refresh the list
         } else {
@@ -1365,7 +1405,7 @@ async function addRemote() {
         }
       } catch (error) {
         console.error('Error adding remote:', error);
-        showGeneralModal('Error', `Failed to add remote: ${escapeHtml(stripErrorCode(cleanIpcError(error)))}`);
+        showFailure(error, 'Failed to add remote');
       } finally {
         if (document.contains(this)) {
           this.disabled = false;
@@ -1384,7 +1424,7 @@ async function addRemote() {
     document.getElementById('remote-type').dispatchEvent(new Event('change'));
   } catch (error) {
     console.error('Error getting plugins:', error);
-    showGeneralModal('Error', 'Error getting remote types: ' + error.message);
+    showFailure(error, 'Cannot list remote types');
   }
 }
 
@@ -1507,19 +1547,13 @@ function createContextMenu(x, y, remote) {
   // Create menu content with proper CS16 styling
   menu.innerHTML = `
     <div class="progress-body" style="padding: 5px 0;">
-      <div class="context-menu-item cs-btn" id="menu-cron" style="display: block; text-align: left; padding: 8px 12px; margin: 0; width: 100%; text-decoration: none; background-color: var(--bg); border: 1px solid var(--border-light) var(--border-dark) var(--border-dark) var(--border-light); cursor: pointer;"
-           onmouseover="this.style.backgroundColor='var(--secondary-accent)'; this.style.color='black'"
-           onmouseout="this.style.backgroundColor='var(--bg)'; this.style.color='var(--text)'">
+      <div class="context-menu-item cs-btn" id="menu-cron" style="display: block; text-align: left; padding: 8px 12px; margin: 0; width: 100%; text-decoration: none; background-color: var(--bg); border: 1px solid var(--border-light) var(--border-dark) var(--border-dark) var(--border-light); cursor: pointer;">
         ${cronIcon}${cronAction}
       </div>
-      <div class="context-menu-item cs-btn" id="menu-edit" style="display: block; text-align: left; padding: 8px 12px; margin: 0; width: 100%; text-decoration: none; background-color: var(--bg); border: 1px solid var(--border-light) var(--border-dark) var(--border-dark) var(--border-light); cursor: pointer;"
-           onmouseover="this.style.backgroundColor='var(--secondary-accent)'; this.style.color='black'"
-           onmouseout="this.style.backgroundColor='var(--bg)'; this.style.color='var(--text)'">
+      <div class="context-menu-item cs-btn" id="menu-edit" style="display: block; text-align: left; padding: 8px 12px; margin: 0; width: 100%; text-decoration: none; background-color: var(--bg); border: 1px solid var(--border-light) var(--border-dark) var(--border-dark) var(--border-light); cursor: pointer;">
         <img src="edit_icon.svg" style="width: 16px; height: 16px; vertical-align: bottom; margin-right: 8px;">Edit
       </div>
-      <div class="context-menu-item cs-btn" id="menu-delete" style="display: block; text-align: left; padding: 8px 12px; margin: 0; width: 100%; text-decoration: none; background-color: var(--bg); border: 1px solid var(--border-light) var(--border-dark) var(--border-dark) var(--border-light); cursor: pointer;"
-           onmouseover="this.style.backgroundColor='var(--secondary-accent)'; this.style.color='black'"
-           onmouseout="this.style.backgroundColor='var(--bg)'; this.style.color='var(--text)'">
+      <div class="context-menu-item cs-btn" id="menu-delete" style="display: block; text-align: left; padding: 8px 12px; margin: 0; width: 100%; text-decoration: none; background-color: var(--bg); border: 1px solid var(--border-light) var(--border-dark) var(--border-dark) var(--border-light); cursor: pointer;">
         <img src="delete_icon.svg" style="width: 16px; height: 16px; vertical-align: bottom; margin-right: 8px;">Delete
       </div>
     </div>
@@ -1551,10 +1585,10 @@ function createContextMenu(x, y, remote) {
         showStatus(result.message, result.warning ? 'warning' : 'success');
         await loadRemotes(); // Refresh table to show updated status
       } else {
-        showGeneralModal('Error', escapeHtml(result.message));
+        showFailure(result, 'Auto-mount not changed');
       }
     } catch (e) {
-      showGeneralModal('Error', `Operation failed: ${escapeHtml(stripErrorCode(cleanIpcError(e)))}`);
+      showFailure(e, 'Auto-mount not changed');
     }
   });
 
@@ -1596,7 +1630,7 @@ async function handleEditRemote(remote) {
     }
 
     if (!plugin) {
-      showGeneralModal('Cannot Edit', `Cannot edit remote '${remote.name}'. No plugin found for type '${remote.type}'.`);
+      showGeneralModal('Cannot Edit', `Cannot edit remote '${escapeHtml(remote.name)}'. No plugin found for type '${escapeHtml(remote.type)}'. Use <code>rclone config</code> for this remote.`);
       return;
     }
 
@@ -1611,11 +1645,7 @@ async function handleEditRemote(remote) {
     await openEditRemoteForm(remote, plugin, remoteConfig);
   } catch (error) {
     console.error('Error editing remote:', error);
-    if (error.message?.includes("not found in config")) {
-      showGeneralModal('Error', `Remote '${remote.name}' not found in the config file anymore.`);
-    } else {
-      showGeneralModal('Error', `Failed to edit remote: ${escapeHtml(stripErrorCode(cleanIpcError(error)))}`);
-    }
+    showFailure(error, 'Cannot edit remote');
   }
 }
 
@@ -1712,12 +1742,12 @@ async function openEditRemoteForm(remote, plugin, remoteConfig) {
         config: config,
         configPathOpt: configPath
       });
-      showGeneralModal('Success', result.message || `Remote '${newName}' updated successfully!`);
+      showGeneralModal('Success', escapeHtml(result.message || `Remote '${newName}' updated successfully!`));
       document.getElementById('edit-remote-modal')?.remove();
       await loadRemotes(); // Refresh the list
     } catch (error) {
       console.error('Error updating remote:', error);
-      showGeneralModal('Error', `Failed to update remote: ${escapeHtml(stripErrorCode(cleanIpcError(error)))}`);
+      showFailure(error, 'Failed to update remote');
     } finally {
       if (document.contains(saveBtn)) {
         saveBtn.disabled = false;
@@ -1837,13 +1867,225 @@ async function handleDeleteRemote(remote) {
         // Reload remotes to reflect the change
         await loadRemotes();
       } else {
-        showGeneralModal('Error', escapeHtml(result.message));
+        showFailure(result, 'Delete failed');
       }
     } catch (error) {
       console.error('Error deleting remote:', error);
-      showGeneralModal('Error', `Failed to delete remote: ${escapeHtml(stripErrorCode(cleanIpcError(error)))}`);
+      showFailure(error, 'Delete failed');
     }
   });
+}
+
+// --- Health check (issue #10) ---------------------------------------------
+// The backend runs read-only checks; this shows them. Every fix is a separate
+// action on the exact items the user ticked (nothing is ticked by default), and
+// the panel shows each item's result before checking again.
+
+let lastHealth = null;
+let mountToolsMissing = false;
+let healthStartupShown = false;
+
+const configPathSetting = () => localStorage.getItem('rcloneConfigPath') || null;
+
+// An open panel is re-rendered with the new rows unless it is showing the result
+// of an action the user just took (refreshPanel: false).
+async function runHealthCheck({ startup = false, refreshPanel = true } = {}) {
+  try {
+    lastHealth = await invoke('get_health', { configPathOpt: configPathSetting() });
+  } catch (error) {
+    lastHealth = { rows: [{ id: 'health', severity: 'unknown', title: 'The health check failed', detail: explain(error).message, actions: [] }], blocking: false, counts: { unknown: 1 } };
+  }
+  const rows = lastHealth.rows || [];
+  mountToolsMissing = rows.some(r => r.id === 'mount-tools');
+  updateButtonStates(selectedRemote);
+
+  const attention = rows.filter(r => r.severity !== 'info').length;
+  if (healthBtn) healthBtn.textContent = attention ? `Health (${attention})` : 'Health';
+  renderHealthBanner(rows.filter(r => r.blocking));
+  if (refreshPanel && document.getElementById('health-modal')) showHealthPanel();
+
+  if (startup && !healthStartupShown) {
+    healthStartupShown = true;
+    if (rows.some(r => r.id.startsWith('interrupted:'))) showHealthPanel();
+    else if (rows.some(r => r.id === 'legacy')) checkLegacyState();
+  }
+  return lastHealth;
+}
+
+function renderHealthBanner(blocking) {
+  const banner = document.getElementById('health-banner');
+  if (!banner) return;
+  if (!blocking.length) {
+    banner.hidden = true;
+    banner.innerHTML = '';
+    return;
+  }
+  banner.hidden = false;
+  banner.innerHTML = blocking.map((row, i) => `
+    <div>${escapeHtml(row.title)}: ${escapeHtml(row.detail || '')}
+      ${(row.actions || []).map((a, j) => `<button class="cs-btn health-banner-action" data-row="${i}" data-action="${j}">${escapeHtml(a.label)}</button>`).join('')}
+    </div>`).join('');
+  banner.querySelectorAll('.health-banner-action').forEach(button => {
+    button.addEventListener('click', () => {
+      const row = blocking[Number(button.dataset.row)];
+      runHealthAction(row, row.actions[Number(button.dataset.action)], [], null);
+    });
+  });
+}
+
+function showHealthPanel() {
+  document.getElementById('health-modal')?.remove();
+  const rows = (lastHealth && lastHealth.rows) || [];
+  const modal = document.createElement('div');
+  modal.id = 'health-modal';
+  modal.className = 'progress-modal';
+  const body = rows.length ? rows.map((row, i) => `
+    <div class="health-row" data-row="${i}">
+      <div><span class="health-severity health-severity-${escapeHtml(row.severity)}">${escapeHtml(row.severity)}</span> ${escapeHtml(row.title)}</div>
+      ${row.detail ? `<div class="health-detail">${escapeHtml(row.detail)}</div>` : ''}
+      ${row.items && row.items.length ? `<ul>${row.items.map((item, j) => `<li>${item.selectable
+        ? `<label><input type="checkbox" class="health-item" data-item="${j}"> ${escapeHtml(item.label)}</label>`
+        : escapeHtml(item.label)}</li>`).join('')}</ul>` : ''}
+      <div>${(row.actions || []).map((a, j) => `<button class="cs-btn health-action" data-action="${j}" ${row.items && row.items.some(item => item.selectable) ? 'disabled' : ''}>${escapeHtml(a.label)}</button>`).join('')}</div>
+      <div class="health-result"></div>
+    </div>`).join('') : '<div class="health-row">No problems found.</div>';
+
+  modal.innerHTML = `
+    <div class="progress-modal-content" style="max-width: 640px;">
+      <div class="progress-header"><span class="progress-title">Health check</span></div>
+      <div class="progress-body" style="padding: 12px;">
+        <div style="max-height: 360px; overflow-y: auto;">${body}</div>
+        <div class="progress-content" style="justify-content: flex-end; padding-top: 10px;">
+          <button class="cs-btn" id="health-recheck-btn">Check again</button>
+          <button class="cs-btn" id="health-close-btn">Close</button>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(modal);
+
+  modal.querySelectorAll('.health-row[data-row]').forEach(rowEl => {
+    const row = rows[Number(rowEl.dataset.row)];
+    const selected = () => [...rowEl.querySelectorAll('.health-item:checked')].map(el => row.items[Number(el.dataset.item)].value);
+    rowEl.querySelectorAll('.health-item').forEach(box => box.addEventListener('change', () => {
+      const count = selected().length;
+      rowEl.querySelectorAll('.health-action').forEach(button => { button.disabled = count === 0; });
+    }));
+    rowEl.querySelectorAll('.health-action').forEach(button => {
+      button.addEventListener('click', () => runHealthAction(row, row.actions[Number(button.dataset.action)], selected(), rowEl));
+    });
+  });
+  document.getElementById('health-close-btn').addEventListener('click', () => modal.remove());
+  document.getElementById('health-recheck-btn').addEventListener('click', () => runHealthCheck());
+}
+
+async function runHealthAction(row, action, selected, rowEl) {
+  const report = (text) => {
+    const target = rowEl && rowEl.querySelector('.health-result');
+    if (target) target.textContent = text;
+    else showGeneralModal('Health', escapeHtml(text).replace(/\n/g, '<br>'));
+  };
+  const configPathOpt = configPathSetting();
+  const describe = (result) => (result && result.success ? result.message : failureText(result).text);
+  try {
+    switch (action.kind) {
+      case 'open-url':
+        await window.api.shell.openExternal(action.url);
+        return;
+      case 'unlock':
+        showUnlockDialog();
+        return;
+      case 'legacy':
+        document.getElementById('health-modal')?.remove();
+        await checkLegacyState();
+        return;
+      case 'recover': {
+        const lines = [];
+        for (const remoteName of selected) {
+          const result = await invoke('recover_mount', { remoteName, configPathOpt });
+          lines.push(`${remoteName}: ${describe(result)}`);
+        }
+        report(lines.join('\n'));
+        break;
+      }
+      case 'remove-orphan-dirs': {
+        const result = await invoke('remove_orphan_dirs', { paths: selected, configPathOpt });
+        report((result.results || []).map(r => `${r.ok ? 'Removed' : 'Kept'}: ${r.path}${r.ok ? '' : ` (${r.error})`}`).join('\n') || describe(result));
+        break;
+      }
+      case 'remove-orphan-cron':
+        report(describe(await invoke('remove_orphan_cron', { lines: selected, configPathOpt })));
+        break;
+      case 'fix-permissions':
+        report(describe(await invoke('fix_config_permissions', { configPathOpt })));
+        break;
+      case 'delete-backup':
+        if (!confirm(`${row.detail}\n\nDelete it?`)) return;
+        report(describe(await invoke('delete_config_backup', { configPathOpt })));
+        break;
+      case 'interrupted': {
+        if (action.action !== 'dismiss' && !confirm(`${action.label}?\n\n${row.detail}\n\nThe other copy is deleted from the config.`)) return;
+        report(describe(await invoke('resolve_interrupted', { id: action.id, action: action.action, configPathOpt })));
+        break;
+      }
+      default:
+        report(`Unknown action ${action.kind}`);
+        return;
+    }
+  } catch (error) {
+    report(failureText(error).text);
+  }
+  rowEl?.querySelectorAll('button, input').forEach(el => { el.disabled = true; });
+  await runHealthCheck({ refreshPanel: !rowEl });
+  await loadRemotes();
+}
+
+// Asks for the password of an encrypted config. It goes to the main process for
+// this session only and is never stored.
+function showUnlockDialog() {
+  if (document.getElementById('unlock-modal')) return;
+  const modal = document.createElement('div');
+  modal.id = 'unlock-modal';
+  modal.className = 'progress-modal';
+  modal.innerHTML = `
+    <div class="progress-modal-content">
+      <div class="progress-header"><span class="progress-title">Unlock rclone config</span></div>
+      <div class="progress-body">
+        <div class="progress-message">Your rclone config is encrypted. Enter its password to use it in this session; de_rclone never stores it.</div>
+        <input type="password" id="unlock-password" class="cs-input" style="width: 100%; margin: 8px 0;" autocomplete="off">
+        <div class="health-result" id="unlock-error"></div>
+        <div class="progress-content" style="justify-content: flex-end; padding-top: 10px;">
+          <button class="cs-btn" id="unlock-cancel-btn" style="margin-right: 5px;">Cancel</button>
+          <button class="cs-btn" id="unlock-ok-btn">Unlock</button>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(modal);
+  const input = document.getElementById('unlock-password');
+  const ok = document.getElementById('unlock-ok-btn');
+  input.focus();
+  const submit = async () => {
+    if (ok.disabled) return;
+    ok.disabled = true;
+    ok.textContent = 'Unlocking...';
+    try {
+      const result = await invoke('unlock_config', { configPathOpt: configPathSetting(), password: input.value });
+      if (result && result.success) {
+        modal.remove();
+        await loadRemotes();
+        await runHealthCheck();
+        return;
+      }
+      document.getElementById('unlock-error').textContent = failureText(result).text;
+    } catch (error) {
+      document.getElementById('unlock-error').textContent = failureText(error).text;
+    }
+    input.value = '';
+    ok.disabled = false;
+    ok.textContent = 'Unlock';
+  };
+  ok.addEventListener('click', submit);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  document.getElementById('unlock-cancel-btn').addEventListener('click', () => modal.remove());
 }
 
 // Export functions for Tauri commands to use if needed

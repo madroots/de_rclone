@@ -188,7 +188,7 @@ test('a denied crontab degrades only the Cron column', { skip }, async (t) => {
     app.cron.mode('denied');
 
     const list = await app.invoke('get_remotes');
-    assert.deepEqual(Array.from(list, r => r.name), ['plain', 'my remote']);
+    assert.deepEqual(Array.from(list, r => r.name).sort(), ['my remote', 'plain']);
     for (const r of list) {
         assert.equal(r.cron, 'Unknown');
         assert.match(r.cron_note, /denied/);

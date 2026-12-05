@@ -28,14 +28,19 @@ const { spawn, spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 const SUITES = [
     'test/remote-lifecycle.test.cjs',
+    'test/config-authority.test.cjs',
     'test/mountinfo.test.cjs',
     'test/crontab.test.cjs',
-    'test/configguard.test.cjs',
+    'test/configfile.test.cjs',
+    'test/rclonerc.test.cjs',
     'test/operations.test.cjs',
     'test/cronentries.test.cjs',
-    'test/oplock.test.cjs'
+    'test/oplock.test.cjs',
+    'test/journal.test.cjs',
+    'test/health.test.cjs',
+    'test/errors.test.cjs'
 ];
-const COPY = ['lib', 'test', 'plugins', 'main.js', 'package.json'];
+const COPY = ['lib', 'test', 'plugins', 'renderer', 'main.js', 'package.json'];
 const CONCURRENCY = 4;
 
 const MUTATIONS = [
@@ -76,8 +81,9 @@ const MUTATIONS = [
         old: ".filter(entry => entry.fsType === 'fuse.rclone');", replacement: '.filter(() => true);'
     },
     {
-        name: 'list-does-not-detect-encrypted-config', file: 'main.js',
-        old: '    assertPlainConfig(content);\n\n    const parsed = [];', replacement: '    const parsed = [];'
+        name: 'list-does-not-detect-encrypted-config', file: 'lib/rclonerc.js',
+        old: "if (password === undefined && !env.RCLONE_CONFIG_PASS && isEncryptedOnDisk(configPath)) {",
+        replacement: 'if (false) {'
     },
     {
         name: 'denied-crontab-breaks-the-list', file: 'main.js',
@@ -86,8 +92,8 @@ const MUTATIONS = [
     },
     {
         name: 'created-remotes-not-remembered-for-rollback', file: 'main.js',
-        old: '    createdThisSession.add(remoteName);\n\n    return { success: true, message: `Successfully added remote',
-        replacement: '    return { success: true, message: `Successfully added remote'
+        old: '    createdThisSession.add(remoteName);\n\n    return { success: true, message: withNote(`Successfully added remote',
+        replacement: '    return { success: true, message: withNote(`Successfully added remote'
     },
     {
         name: 'cron-add-write-not-verified', file: 'main.js',
@@ -110,8 +116,8 @@ const MUTATIONS = [
     // --- main.js: operation locks, cancel, quit (#9) ---------------------------
     {
         name: 'handle-locked-bypasses-locks', file: 'main.js',
-        old: 'const outcome = await locks.run(keys(args || {}), operation, () => handler(event, args));',
-        replacement: 'const outcome = { busy: false, value: await handler(event, args) };'
+        old: 'const outcome = await locks.run(keys(args || {}), operation, async () => {',
+        replacement: 'const outcome = await (async (run) => ({ busy: false, value: await run() }))(async () => {'
     },
     {
         name: 'cancel-test-does-not-kill-the-child', file: 'main.js',
@@ -199,15 +205,151 @@ const MUTATIONS = [
         old: '        if (error) return { ok: false,', replacement: '        if (false) return { ok: false,'
     },
 
-    // --- lib/configguard.js ----------------------------------------------------
+    // --- rclone as the config authority (#6) -------------------------------------
     {
-        name: 'configguard-new-content-not-checked-for-encryption', file: 'lib/configguard.js',
-        old: '    assertPlainConfig(content);\n\n    const target', replacement: '    const target'
+        name: 'listing-trusts-the-daemon-copy', file: 'main.js',
+        old: '    // rcd keeps serving its previous copy when a reload fails; never show that as current.\n    await rcloneConfig.assertParsesOnDisk(configPath);\n',
+        replacement: ''
     },
     {
-        name: 'configguard-disk-recheck-before-rename-removed', file: 'lib/configguard.js',
-        old: '        checkDiskUnchanged(target, original, fsImpl);\n\n        try {\n            fsImpl.renameSync',
-        replacement: '        try {\n            fsImpl.renameSync'
+        name: 'change-skips-on-disk-parse-check', file: 'main.js',
+        old: '    await rcloneConfig.assertParsesOnDisk(configPath);\n    const backup = backupConfig(configPath, fs);',
+        replacement: '    const backup = backupConfig(configPath, fs);'
+    },
+    {
+        name: 'delete-parse-check-after-unmount', file: 'main.js',
+        old: '        await rcloneConfig.assertParsesOnDisk(configPath);\n        const st = await getMountState(remoteName);',
+        replacement: '        const st = await getMountState(remoteName);'
+    },
+    {
+        name: 'no-backup-before-change', file: 'main.js',
+        old: '    const backup = backupConfig(configPath, fs);\n    await change(backup);',
+        replacement: '    const backup = null;\n    await change(backup);'
+    },
+    {
+        name: 'permissions-never-restricted', file: 'main.js',
+        old: 'const perms = restrictPermissions(configPath, fs, os.userInfo().uid);',
+        replacement: 'const perms = { changed: false, warning: null };'
+    },
+    {
+        name: 'update-sends-every-key', file: 'main.js',
+        old: "'config/update', { name: remoteName, parameters: set,",
+        replacement: "'config/update', { name: remoteName, parameters: final,"
+    },
+    {
+        name: 'new-secret-not-obscured-on-full-write', file: 'main.js',
+        old: "if (passwords.has(key)) parameters[key] = (await rcCall(configPath, 'core/obscure', { clear: value })).obscured;",
+        replacement: 'if (false) parameters[key] = value;'
+    },
+    {
+        name: 'rename-refusal-skipped', file: 'main.js',
+        old: '        await assertRenameAllowed(remoteName);\n', replacement: ''
+    },
+    {
+        name: 'rename-undo-ignores-that-old-is-gone', file: 'main.js',
+        old: "if (old === 'present') await undo(", replacement: "if (old !== 'unknown') await undo("
+    },
+    {
+        name: 'failed-add-not-cleaned-up', file: 'main.js',
+        old: "const undone = await rcCall(configPath, 'config/delete', { name: remoteName }).then(() => null, undo => undo);",
+        replacement: 'const undone = null;'
+    },
+    {
+        name: 'edit-undo-does-not-restore', file: 'main.js',
+        old: ": rcCall(configPath, 'config/create', { name: remoteName, type: current.type,",
+        replacement: ": rcCall(configPath, 'core/version', { name: remoteName, type: current.type,"
+    },
+    {
+        name: 'stale-cleanup-kills-live-instances', file: 'lib/rclonerc.js',
+        old: 'return !Number.isInteger(owner) || owner <= 0 || !fsImpl.existsSync(`/proc/${owner}`);',
+        replacement: 'return true;'
+    },
+    // Not listed: giving rclone the symlink instead of its target. Only rclone v1.61
+    // replaces the link on save (newer versions follow it), so on the rclone this
+    // check runs with the mutant is equivalent. The v1.61 CI job covers it.
+    // --- health check and reconciliation (#10) -----------------------------------
+    {
+        name: 'orphan-dirs-removed-recursively', file: 'main.js',
+        old: "            fs.rmdirSync(p); // non-recursive: a directory with content stays",
+        replacement: "            fs.rmSync(p, { recursive: true });"
+    },
+    {
+        name: 'orphan-dir-of-a-remote-removed', file: 'main.js',
+        old: "        if (names.includes(name)) return { path: p, ok: false, error: `belongs to the remote ${name}` };\n",
+        replacement: ''
+    },
+    {
+        name: 'orphan-dir-outside-managed-root-removed', file: 'main.js',
+        old: "if (path.dirname(p) !== managedRoot() || !name || name === '.' || name === '..')",
+        replacement: "if (!name || name === '.' || name === '..')"
+    },
+    {
+        name: 'orphan-cron-eligibility-skipped', file: 'main.js',
+        old: "if (lines.some(line => !present.includes(line) || !isOrphanManagedLine(line, names, configPath))) {",
+        replacement: 'if (false) {'
+    },
+    {
+        name: 'interrupted-rename-resolved-without-equality-check', file: 'main.js',
+        old: "if (!remoteExists(oldParams) || !remoteExists(newParams) || !sameParams(oldParams, newParams)) {",
+        replacement: 'if (!remoteExists(oldParams) || !remoteExists(newParams)) {'
+    },
+    {
+        name: 'startup-skips-rcd-cleanup', file: 'main.js',
+        old: '    startupLeftovers = rcloneConfig.cleanupStale();', replacement: ''
+    },
+    {
+        name: 'journal-reports-live-instances', file: 'lib/journal.js',
+        old: '            if (writerAlive(entry)) continue;',
+        replacement: '            if (entry.pid === pid) continue;'
+    },
+    {
+        name: 'operations-not-journaled', file: 'main.js',
+        old: '            const id = record ? journal.begin({ channel, operation, ...record(args || {}) }) : null;',
+        replacement: '            const id = null;'
+    },
+    // --- regressions found by the independent review ---------------------------
+    {
+        name: 'deleted-config-resurrected', file: 'lib/rclonerc.js',
+        old: '                else if (daemon.sawFile) stopDaemon(daemon);\n', replacement: ''
+    },
+    {
+        name: 'rename-uncertain-deletes-new-copy', file: 'main.js',
+        old: "remoteExists(p) ? 'present' : 'gone'), () => 'unknown');",
+        replacement: "remoteExists(p) ? 'present' : 'gone'), () => 'present');"
+    },
+    {
+        name: 'rcd-inherits-rclone-env', file: 'lib/rclonerc.js',
+        old: "const baseEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('RCLONE_') || key === 'RCLONE_CONFIG_PASS'));",
+        replacement: 'const baseEnv = env;'
+    },
+    {
+        name: 'orphan-cron-ignores-config-file', file: 'main.js',
+        old: 'return remote !== null && lineUsesConfig(line, configPath) && !remotes.includes(remote);',
+        replacement: 'return remote !== null && !remotes.includes(remote);'
+    },
+    {
+        name: 'missing-config-means-no-remotes', file: 'main.js',
+        old: "if (!fs.existsSync(configPath)) return { names: null, state: 'missing',",
+        replacement: "if (!fs.existsSync(configPath)) return { names: [], state: 'missing',"
+    },
+    {
+        name: 'undecryptable-config-not-offered-unlock', file: 'main.js',
+        old: "const locked = e.code === 'CONFIG_ENCRYPTED' || e.code === 'CONFIG_LOCKED';",
+        replacement: "const locked = e.code === 'CONFIG_ENCRYPTED';"
+    },
+    {
+        name: 'journal-trusts-a-reused-pid', file: 'lib/journal.js',
+        old: '            return entry.boot === boot && procStart(entry.pid) === entry.start;',
+        replacement: '            return isAlive(entry.pid);'
+    },
+    {
+        name: 'edit-form-receives-unshown-fields', file: 'main.js',
+        old: "if (key === 'type' || (shown.has(key) && !secret.has(key) && value !== 'undefined')) result[key] = value;",
+        replacement: "if (!secret.has(key) && value !== 'undefined') result[key] = value;"
+    },
+    {
+        name: 'wrong-password-kept', file: 'lib/rclonerc.js',
+        old: '            if (previous === undefined) passwords.delete(configPath);\n            else passwords.set(configPath, previous);\n', replacement: ''
     }
 ];
 
@@ -282,6 +424,13 @@ async function main() {
         process.exit(2);
     }
     const selected = only.length ? MUTATIONS.filter(m => only.includes(m.name)) : MUTATIONS;
+
+    // Without a usable rclone the config suites skip, and every mutation would "survive".
+    const { rcloneSkip } = require('../test/helpers/app-harness.cjs');
+    if (rcloneSkip) {
+        console.error(`Mutation testing needs rclone: ${rcloneSkip}`);
+        process.exit(1);
+    }
 
     const baseline = await check(null);
     if (baseline.status !== 'PASS') {

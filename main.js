@@ -1,14 +1,18 @@
 const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const http = require('http');
 const { execFile, spawn } = require('child_process');
 const os = require('os');
 const { AppError } = require('./lib/errors');
 const mountinfo = require('./lib/mountinfo');
 const { createCrontabClient } = require('./lib/crontab');
-const { buildManagedLine, findEntries, removeLines, removeManaged } = require('./lib/cronentries');
-const { assertPlainConfig, writeConfigAtomic } = require('./lib/configguard');
+const { buildManagedLine, classifyCronLine, findEntries, looksLikeRcloneMount, managedConfigOf, managedRemoteOf, removeLines, removeManaged } = require('./lib/cronentries');
+const { backupConfig, restrictPermissions, detectConfigFormat, BACKUP_SUFFIX } = require('./lib/configfile');
+const { createRcloneConfig } = require('./lib/rclonerc');
 const { createOperationLocks, busyMessage } = require('./lib/oplock');
+const { createJournal } = require('./lib/journal');
+const { buildHealthReport } = require('./lib/health');
 
 let mainWindow;
 
@@ -23,21 +27,32 @@ function createWindow() {
             preload: path.join(__dirname, 'preload.js'),
             nodeIntegration: false,
             contextIsolation: true,
+            sandbox: true,
         },
     });
 
     // Explicitly remove the menu for production feel
     mainWindow.setMenu(null);
+    // The window only ever shows the bundled UI: no navigation, no new windows.
+    mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+    mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     mainWindow.loadFile('renderer/index.html');
 }
 
+// What the startup cleanup found; the health panel reports it.
+let startupLeftovers = { dirs: [], killed: [] };
+
 app.whenReady().then(() => {
+    // An rclone rcd left behind by a crashed or killed earlier run is stopped here.
+    startupLeftovers = rcloneConfig.cleanupStale();
     createWindow();
 
     app.on('activate', () => {
         if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
 });
+
+app.on('will-quit', () => rcloneConfig.stop());
 
 app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
@@ -53,7 +68,7 @@ function expandTilde(filePath) {
 }
 
 function getRcloneConfigPath(customPath) {
-    if (customPath) return expandTilde(customPath);
+    if (customPath) return path.resolve(expandTilde(customPath));
     return path.join(os.homedir(), '.config', 'rclone', 'rclone.conf');
 }
 
@@ -62,16 +77,8 @@ function getRcloneConfigPath(customPath) {
 // cleanup because nothing of ours can exist for a remote that was just created.
 const createdThisSession = new Set();
 
-function runRclone(args, options = {}) {
-    return execFilePromise('rclone', args, { timeout: 20000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024, ...options });
-}
-
-function readConfigFile(configPath) {
-    try {
-        return fs.readFileSync(configPath, 'utf8');
-    } catch (e) {
-        throw new AppError('CONFIG_UNREADABLE', `Could not read ${configPath}: ${e.message}`);
-    }
+function getRuntimeDir() {
+    return process.env.XDG_RUNTIME_DIR || `/run/user/${os.userInfo().uid}`;
 }
 
 function getMountDir(remoteName) {
@@ -80,10 +87,72 @@ function getMountDir(remoteName) {
         /[/\\\0\r\n]/.test(remoteName) || remoteName === '.' || remoteName === '..') {
         throw new Error('Remote name cannot be used as a managed mount path');
     }
-    const uid = os.userInfo().uid;
-    const runtimeDir = process.env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
-    return path.join(runtimeDir, 'rclone-mounts', remoteName);
+    return path.join(getRuntimeDir(), 'rclone-mounts', remoteName);
 }
+
+// --- rclone config authority (issue #6) ---
+// Every read and write of rclone.conf is an rc call to a private `rclone rcd`;
+// nothing in this app parses or writes the config itself.
+const rcloneConfig = createRcloneConfig({
+    spawn,
+    execFile,
+    http,
+    fsImpl: fs,
+    env: process.env,
+    socketParent: () => (fs.existsSync(getRuntimeDir()) ? getRuntimeDir() : os.tmpdir())
+});
+
+function rcCall(configPath, method, params) {
+    return rcloneConfig.call(configPath, method, params);
+}
+
+// Parameters of one remote as rclone stores them (secrets obscured); {} when absent.
+async function getRemoteParams(configPath, remoteName) {
+    const params = await rcCall(configPath, 'config/get', { name: remoteName });
+    return params && typeof params === 'object' ? params : {};
+}
+
+function remoteExists(params) {
+    return Object.keys(params).length > 0;
+}
+
+// config/create and config/update answer 200 even when the backend refused the
+// values or wants more answers; both are failures here.
+function checkConfigResult(result, what) {
+    if (result && result.Error) throw new AppError('CONFIG_REJECTED', `rclone refused to ${what}: ${result.Error}`);
+    if (result && result.State) throw new AppError('CONFIG_NEEDS_INPUT', `rclone needs interactive answers to ${what}; use \`rclone config\` for this remote.`);
+}
+
+// Environment for rclone processes that read the config (mount, lsf): the password
+// of an unlocked encrypted config goes in RCLONE_CONFIG_PASS, never in argv.
+function rcloneEnv(configPath) {
+    const extra = rcloneConfig.envFor(configPath);
+    return extra ? { ...process.env, ...extra } : process.env;
+}
+
+// Permission warnings are shown once per config path and session.
+const permissionWarned = new Set();
+
+// Every config change: rclone must be able to read the file as it is now, a byte
+// copy is kept beside it, then rclone saves (its own atomic temp + rename), and
+// finally the permissions are checked. Returns a note for the user, or ''.
+async function changeConfig(configPath, change) {
+    await rcloneConfig.assertParsesOnDisk(configPath);
+    const backup = backupConfig(configPath, fs);
+    await change(backup);
+    const perms = restrictPermissions(configPath, fs, os.userInfo().uid);
+    if (perms.changed) return perms.message;
+    if (perms.warning && !permissionWarned.has(configPath)) {
+        permissionWarned.add(configPath);
+        return perms.warning;
+    }
+    return '';
+}
+
+const withNote = (message, note) => (note ? `${message}. ${note}` : message);
+
+// Electron forwards only an error's message, so added context needs a new error.
+const amend = (e, detail) => new AppError(e.code || 'CONFIG_CHANGE_FAILED', detail);
 
 // --- IPC Handlers ---
 
@@ -91,35 +160,16 @@ ipcMain.handle('get_remotes', async (event, { configPathOpt }) => {
     const configPath = getRcloneConfigPath(configPathOpt);
 
     if (!fs.existsSync(configPath)) {
-        throw new Error(`rclone.conf not found at ${configPath}`);
+        throw new AppError('CONFIG_MISSING', `rclone.conf not found at ${configPath}`);
     }
 
-    const content = readConfigFile(configPath);
-    assertPlainConfig(content);
-
-    const parsed = [];
-    let currentSection = null;
-    let currentType = null;
-    const flush = () => {
-        if (currentSection && currentType) parsed.push({ name: currentSection, type: currentType });
-    };
-    for (const line of content.split('\n')) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
-
-        if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
-            flush();
-            currentSection = trimmed.slice(1, -1);
-            currentType = null;
-        } else {
-            // Exact key match: only `type = ...` sets the remote type
-            const eq = trimmed.indexOf('=');
-            if (eq > 0 && trimmed.slice(0, eq).trim() === 'type') {
-                currentType = trimmed.slice(eq + 1).trim();
-            }
-        }
-    }
-    flush();
+    const dump = await rcCall(configPath, 'config/dump', {});
+    // rcd keeps serving its previous copy when a reload fails; never show that as current.
+    await rcloneConfig.assertParsesOnDisk(configPath);
+    // A section without a type is not a usable remote (rclone refuses to use it too).
+    const parsed = Object.entries(dump || {})
+        .filter(([, params]) => params && typeof params.type === 'string' && params.type)
+        .map(([name, params]) => ({ name, type: params.type }));
 
     // Every probe below is isolated: an unreadable mount table, a dead mount or an
     // unavailable crontab degrades that one column, never the whole list.
@@ -167,15 +217,32 @@ function execFilePromise(file, args, options = {}) {
 // it comes from.
 const locks = createOperationLocks();
 
-function handleLocked(channel, { keys, operation, onBusy = 'result' }, handler) {
+// Each state-changing operation is recorded while it runs, so the next start can
+// explain one that was cut short by a crash or kill (see get_health).
+const journal = createJournal({
+    fsImpl: fs,
+    dir: () => path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'de_rclone', 'journal')
+});
+
+// `record(args)` describes the operation for the journal: names and paths only.
+function handleLocked(channel, { keys, operation, onBusy = 'result', record = null }, handler) {
     ipcMain.handle(channel, async (event, args) => {
-        const outcome = await locks.run(keys(args || {}), operation, () => handler(event, args));
+        const outcome = await locks.run(keys(args || {}), operation, async () => {
+            const id = record ? journal.begin({ channel, operation, ...record(args || {}) }) : null;
+            try {
+                return await handler(event, args);
+            } finally {
+                journal.end(id);
+            }
+        });
         if (!outcome.busy) return outcome.value;
         const message = busyMessage(outcome);
         if (onBusy === 'throw') throw new AppError('BUSY', message);
         return { success: false, code: 'BUSY', message };
     });
 }
+
+const recordRemote = ({ remoteName, configPathOpt }) => ({ remoteName: String(remoteName ?? ''), configPath: getRcloneConfigPath(configPathOpt) });
 
 // Let in-flight changes finish (bounded) before the app exits, so a quit does not
 // cut a mount, unmount or config write in half.
@@ -192,10 +259,10 @@ app.on('before-quit', async (event) => {
 });
 
 function validateRemoteName(name) {
-    if (!name) throw new Error("remote_name is required");
+    if (!name) throw new AppError('INVALID_NAME', 'remote_name is required');
     // Whitelist: prevents INI corruption ([, ], newlines) and broken shell commands
-    if (!/^[A-Za-z0-9_.\-]+$/.test(name) || name === '.' || name === '..') {
-        throw new Error("remote_name may only contain letters, digits, '_', '-', '.'");
+    if (typeof name !== 'string' || !/^[A-Za-z0-9_.\-]+$/.test(name) || name === '.' || name === '..') {
+        throw new AppError('INVALID_NAME', "remote_name may only contain letters, digits, '_', '-', '.'");
     }
 }
 
@@ -307,7 +374,7 @@ function failureFrom(e, fallbackCode = 'OPERATION_FAILED') {
     return { success: false, code: e.code || fallbackCode, message: e.detail || e.message };
 }
 
-handleLocked('mount_remote', { keys: ({ remoteName }) => [`remote:${remoteName}`], operation: 'mounting' }, async (event, { remoteName, configPathOpt }) => {
+handleLocked('mount_remote', { keys: ({ remoteName }) => [`remote:${remoteName}`], operation: 'mounting', record: recordRemote }, async (event, { remoteName, configPathOpt }) => {
     const st = await getMountState(remoteName);
     if (st.state === 'mounted') {
         return { success: true, message: `${remoteName} is already mounted at ${st.mountPoint}` };
@@ -335,7 +402,7 @@ handleLocked('mount_remote', { keys: ({ remoteName }) => [`remote:${remoteName}`
         // --daemon makes rclone fork itself. The parent waits for the mount to be
         // ready (--daemon-wait, 60s) and exits 0, or non-zero with the reason on
         // stderr. That exit status is the authority; the mount table confirms it.
-        const child = spawn('rclone', args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+        const child = spawn('rclone', args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true, env: rcloneEnv(configPath) });
 
         let stderrBuf = '';
         child.stderr.on('data', (d) => {
@@ -390,7 +457,7 @@ handleLocked('mount_remote', { keys: ({ remoteName }) => [`remote:${remoteName}`
     return result;
 });
 
-handleLocked('unmount_remote', { keys: ({ remoteName }) => [`remote:${remoteName}`], operation: 'unmounting' }, async (event, { remoteName }) => {
+handleLocked('unmount_remote', { keys: ({ remoteName }) => [`remote:${remoteName}`], operation: 'unmounting', record: recordRemote }, async (event, { remoteName }) => {
     try {
         const wasMounted = await unmountRemote(remoteName);
         return { success: wasMounted, message: wasMounted ? `Successfully unmounted ${remoteName}` : `${remoteName} is not mounted.` };
@@ -399,7 +466,7 @@ handleLocked('unmount_remote', { keys: ({ remoteName }) => [`remote:${remoteName
     }
 });
 
-handleLocked('recover_mount', { keys: ({ remoteName }) => [`remote:${remoteName}`], operation: 'recovering the mount' }, async (event, { remoteName }) => {
+handleLocked('recover_mount', { keys: ({ remoteName }) => [`remote:${remoteName}`], operation: 'recovering the mount', record: recordRemote }, async (event, { remoteName }) => {
     try {
         await unmountRemote(remoteName, { recover: true });
         return { success: true, message: `Recovered the stale mount of ${remoteName}` };
@@ -408,15 +475,22 @@ handleLocked('recover_mount', { keys: ({ remoteName }) => [`remote:${remoteName}
     }
 });
 
+// Only managed mount directories are opened (the Open Folder button).
 ipcMain.handle('open_folder', async (event, { path: folderPath }) => {
+    const root = path.join(getRuntimeDir(), 'rclone-mounts');
+    if (typeof folderPath !== 'string' || path.dirname(path.resolve(folderPath)) !== root) {
+        throw new AppError('INVALID_ARGUMENT', 'Only managed mount folders can be opened');
+    }
     const error = await shell.openPath(folderPath);
     if (error) {
-        throw new Error(error);
+        throw new AppError('OPERATION_FAILED', error);
     }
     return { success: true, message: `Opened folder: ${folderPath}` };
 });
 
+// Links in the UI (About, install instructions) are https only.
 ipcMain.handle('open_external', async (event, url) => {
+    if (typeof url !== 'string' || !/^https:\/\//.test(url)) throw new AppError('INVALID_ARGUMENT', 'Only https links can be opened');
     await shell.openExternal(url);
 });
 
@@ -428,7 +502,7 @@ ipcMain.handle('test_connection', async (event, { remoteName, configPathOpt, req
     const args = ['lsf', `${remoteName}:`];
     if (configPathOpt) args.push('--config', configPath);
 
-    const run = execFilePromise('rclone', args, { timeout: 12000, killSignal: 'SIGTERM' });
+    const run = execFilePromise('rclone', args, { timeout: 12000, killSignal: 'SIGTERM', env: rcloneEnv(configPath) });
     const entry = { child: run.child, cancelled: false };
     if (requestId) inflightTests.set(requestId, entry);
     try {
@@ -467,8 +541,9 @@ ipcMain.handle('cancel_test', async (event, { requestId }) => {
 const LATENCY_TIMEOUT_MS = 20000;
 const RCLONE_LOG_PREFIX_RE = /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2} [A-Z]+\s*: /;
 ipcMain.handle('check_latency', async (event, { remoteName, configPathOpt }) => {
+    const configPath = getRcloneConfigPath(configPathOpt);
     const args = ['lsf', `${remoteName}:`, '--max-depth', '1'];
-    if (configPathOpt) args.push('--config', getRcloneConfigPath(configPathOpt));
+    if (configPathOpt) args.push('--config', configPath);
 
     return new Promise(resolve => {
         const start = Date.now();
@@ -476,7 +551,7 @@ ipcMain.handle('check_latency', async (event, { remoteName, configPathOpt }) => 
         let timedOut = false;
         let child;
         try {
-            child = spawn('rclone', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+            child = spawn('rclone', args, { stdio: ['ignore', 'ignore', 'pipe'], env: rcloneEnv(configPath) });
         } catch (e) {
             resolve({ success: false, error: e.message });
             return;
@@ -505,15 +580,6 @@ ipcMain.handle('check_latency', async (event, { remoteName, configPathOpt }) => 
             }
         });
     });
-});
-
-ipcMain.handle('is_rclone_installed', async () => {
-    try {
-        await execFilePromise('rclone', ['--version']);
-        return true;
-    } catch {
-        return false;
-    }
 });
 
 ipcMain.handle('get_app_version', () => {
@@ -605,13 +671,17 @@ ipcMain.handle('get_cron_entries', async (event, { remoteName }) => {
     return { status: cron.status, managed: [], manual: [], note: cronProblem(cron) };
 });
 
-handleLocked('add_to_cron', { keys: ({ remoteName }) => ['crontab', `remote:${remoteName}`], operation: 'changing auto-mount' }, async (event, { remoteName, configPathOpt }) => {
+handleLocked('add_to_cron', { keys: ({ remoteName }) => ['crontab', `remote:${remoteName}`], operation: 'changing auto-mount', record: recordRemote }, async (event, { remoteName, configPathOpt }) => {
     try {
         if (/[\r\n]/.test(String(remoteName))) {
             throw new AppError('INVALID_NAME', 'Remote name contains unsupported characters');
         }
         const mountPoint = getMountDir(remoteName);
         const configPath = getRcloneConfigPath(configPathOpt);
+        // cron starts the mount with no way to ask for the password of an encrypted config.
+        if (rcloneConfig.isEncrypted(configPath)) {
+            throw new AppError('CRON_CONFIG_ENCRYPTED', 'Auto-mount cannot be enabled for an encrypted rclone config: at boot nothing can enter its password. Mount it from the app after unlocking, or set up a --password-command entry yourself.');
+        }
         const line = buildManagedLine({ remoteName, mountPoint, configPath });
 
         // Append the new line verbatim; passing the entry through a shell would
@@ -638,7 +708,7 @@ handleLocked('add_to_cron', { keys: ({ remoteName }) => ['crontab', `remote:${re
     }
 });
 
-handleLocked('remove_from_cron', { keys: ({ remoteName }) => ['crontab', `remote:${remoteName}`], operation: 'changing auto-mount' }, async (event, { remoteName, configPathOpt }) => {
+handleLocked('remove_from_cron', { keys: ({ remoteName }) => ['crontab', `remote:${remoteName}`], operation: 'changing auto-mount', record: recordRemote }, async (event, { remoteName, configPathOpt }) => {
     try {
         // Only entries this app wrote are removed here; hand-written ones are never touched.
         const outcome = await crontab.edit(content => {
@@ -675,6 +745,9 @@ handleLocked('remove_from_cron', { keys: ({ remoteName }) => ['crontab', `remote
 // --- Plugin & Config Functions ---
 
 function loadPluginData(pluginName) {
+    if (typeof pluginName !== 'string' || !/^[A-Za-z0-9_-]+$/.test(pluginName)) {
+        throw new AppError('PLUGIN_NOT_FOUND', `Plugin ${pluginName} not found`);
+    }
     const potentialPaths = [
         path.join(__dirname, 'plugins'),
         path.join(process.cwd(), 'plugins'),
@@ -686,17 +759,18 @@ function loadPluginData(pluginName) {
             return JSON.parse(fs.readFileSync(pluginConfigPath, 'utf8'));
         }
     }
-    throw new Error(`Plugin ${pluginName} not found`);
+    throw new AppError('PLUGIN_NOT_FOUND', `Plugin ${pluginName} not found`);
 }
 
 function getPluginFields(pluginData) {
     return [...(pluginData.basic_fields || []), ...(pluginData.advanced_fields || [])];
 }
 
+// Fields the form never pre-fills: an empty value means "keep the stored one".
 function getSecretFieldNames(pluginData) {
     return new Set(
         getPluginFields(pluginData)
-            .filter(field => field.obscure === true || field.name === 'pass')
+            .filter(field => field.type === 'password' || field.obscure === true)
             .map(field => field.name)
     );
 }
@@ -708,209 +782,234 @@ function isUnsetValue(value) {
         String(value).trim() === '' || String(value).trim() === 'undefined';
 }
 
+function assertConfigObject(config) {
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+        throw new AppError('INVALID_ARGUMENT', 'config must be an object of field values');
+    }
+}
+
 function assertNoNewlines(config) {
     for (const key of Object.keys(config)) {
         if (key === 'remote_name') continue;
         const value = config[key];
         if (value !== undefined && value !== null && /[\r\n]/.test(String(value))) {
-            throw new Error(`Field '${key}' must not contain newlines`);
+            throw new AppError('INVALID_VALUE', `Field '${key}' must not contain newlines`);
         }
     }
 }
 
-async function obscureSecretValues(processedConfig, secretNames) {
-    for (const key of Object.keys(processedConfig)) {
-        const value = processedConfig[key];
-        if (!secretNames.has(key) || isUnsetValue(value)) continue;
-        try {
-            // execFile: no shell, so passwords with $, `, ", \ etc. reach rclone verbatim
-            const { stdout } = await execFilePromise('rclone', ['obscure', String(value)]);
-            processedConfig[key] = stdout.trim();
-        } catch (e) {
-            throw new Error(`Failed to obscure ${key}: ${e.stderr || e.error?.message || e.message}`);
+function assertRequiredFields(fields, values) {
+    for (const field of fields) {
+        if (field.required && isUnsetValue(values[field.name])) {
+            throw new AppError('FIELD_REQUIRED', `Required field '${field.name}' is missing`);
         }
     }
 }
 
-function getConfigSections(content) {
-    const lines = content.split('\n');
-    const sections = [];
-    lines.forEach((line, index) => {
-        const trimmed = line.trim();
-        if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
-            sections.push({ name: trimmed.slice(1, -1), start: index, end: lines.length });
-        }
-    });
-    sections.forEach((section, i) => {
-        if (i + 1 < sections.length) section.end = sections[i + 1].start;
-    });
-    return sections;
+// Option names rclone stores obscured for a backend (IsPassword), as rclone reports them.
+const passwordOptionCache = new Map();
+async function passwordOptions(configPath, type) {
+    if (!passwordOptionCache.has(type)) {
+        const { providers } = await rcCall(configPath, 'config/providers', {});
+        const provider = (providers || []).find(p => p.Prefix === type || p.Name === type);
+        if (!provider) throw new AppError('BACKEND_UNKNOWN', `This rclone does not know the backend '${type}'`);
+        passwordOptionCache.set(type, new Set((provider.Options || []).filter(o => o.IsPassword).map(o => o.Name)));
+    }
+    return passwordOptionCache.get(type);
 }
 
-handleLocked('add_remote_with_plugin', { keys: ({ config }) => ['config', `remote:${config && config.remote_name}`], operation: 'adding a remote', onBusy: 'throw' }, async (event, { pluginName, config, configPathOpt }) => {
-    const pluginData = loadPluginData(pluginName);
-    const allFields = getPluginFields(pluginData);
-    const secretNames = getSecretFieldNames(pluginData);
-
+// What an edit changes: `set` holds new values as typed (secrets in plain text),
+// `clear` the keys to remove. Keys the form does not send (token, shell_type, ...)
+// are never touched.
+function planEdit(current, config, allFields, secretFields) {
+    const set = {};
+    const clear = new Set();
+    for (const [key, raw] of Object.entries(config)) {
+        if (key === 'remote_name' || key === 'type') continue;
+        if (isUnsetValue(raw)) {
+            if (!secretFields.has(key) && key in current) clear.add(key);
+            continue;
+        }
+        const value = String(raw);
+        if (secretFields.has(key) || current[key] !== value) set[key] = value;
+    }
+    // Keys that older plugin versions wrote under the wrong name, and "undefined" values.
     for (const field of allFields) {
-        if (field.required && isUnsetValue(config[field.name])) {
-            throw new Error(`Required field '${field.name}' is missing`);
+        for (const legacyName of field.legacy_names || []) {
+            if (legacyName in current) clear.add(legacyName);
         }
     }
+    for (const [key, value] of Object.entries(current)) {
+        if (key !== 'type' && value === 'undefined' && !(key in set)) clear.add(key);
+    }
+    return { set, clear: [...clear] };
+}
+
+function sameParams(a, b) {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every(key => Object.prototype.hasOwnProperty.call(b, key) && String(a[key]) === String(b[key]));
+}
+
+// rclone has no rename: a remote may only be renamed when nothing outside the
+// config still refers to the old name.
+async function assertRenameAllowed(remoteName) {
+    const st = await getMountState(remoteName);
+    if (st.state !== 'unmounted') {
+        throw new AppError('RENAME_REFUSED', `Unmount ${remoteName} and disable auto-mount first (mounted: ${MOUNT_LABELS[st.state]}).`);
+    }
+    const cron = await crontab.read();
+    if (cron.status === 'ok' || cron.status === 'empty') {
+        const { managed, manual } = findEntries(cron.content, remoteName);
+        if (managed.length || manual.length) {
+            throw new AppError('RENAME_REFUSED', `Unmount ${remoteName} and disable auto-mount first: its ${managed.length ? 'auto-mount entry' : 'hand-written cron entry'} would still use the old name.`);
+        }
+    } else if (!(cron.status === 'unavailable' && cron.reason === 'not-installed')) {
+        throw new AppError('RENAME_REFUSED', `Cannot rename ${remoteName} while its auto-mount entries cannot be checked: ${cronProblem(cron)}`);
+    }
+}
+
+handleLocked('add_remote_with_plugin', { keys: ({ config }) => ['config', `remote:${config && config.remote_name}`], operation: 'adding a remote', onBusy: 'throw', record: ({ config, configPathOpt }) => recordRemote({ remoteName: config && config.remote_name, configPathOpt }) }, async (event, { pluginName, config, configPathOpt }) => {
+    const pluginData = loadPluginData(pluginName);
+    assertConfigObject(config);
+    assertRequiredFields(getPluginFields(pluginData), config);
     assertNoNewlines(config);
-
-    const configPath = getRcloneConfigPath(configPathOpt);
-    const configDir = path.dirname(configPath);
-    if (!fs.existsSync(configDir)) fs.mkdirSync(configDir, { recursive: true });
-
-    const original = fs.existsSync(configPath) ? readConfigFile(configPath) : null;
-    assertPlainConfig(original ?? '');
-    const currentConfigContent = original ?? '';
-
-    const processedConfig = { ...config };
-    await obscureSecretValues(processedConfig, secretNames);
-
-    const remoteName = processedConfig.remote_name;
+    const remoteName = config.remote_name;
     validateRemoteName(remoteName);
 
-    // Reject duplicates: appending a second [name] section silently corrupts
-    // the remote definition (keys merge/override depending on parser).
-    if (getConfigSections(currentConfigContent).some(section => section.name === remoteName)) {
-        throw new Error(`Remote '${remoteName}' already exists in the config`);
+    const configPath = getRcloneConfigPath(configPathOpt);
+    if (remoteExists(await getRemoteParams(configPath, remoteName))) {
+        throw new AppError('REMOTE_EXISTS', `Remote '${remoteName}' already exists in the config`);
     }
 
-    let newBlock = `\n[${remoteName}]\ntype = ${pluginName}\n`;
-    for (const key in processedConfig) {
-        if (key === 'remote_name') continue;
-        const value = processedConfig[key];
-        // Skip empty optional fields instead of writing bare `key = ` lines
-        if (isUnsetValue(value)) continue;
-        newBlock += `${key} = ${value}\n`;
+    // Skip empty optional fields instead of writing bare `key = ` lines.
+    const parameters = {};
+    for (const [key, value] of Object.entries(config)) {
+        if (key === 'remote_name' || key === 'type' || isUnsetValue(value)) continue;
+        parameters[key] = String(value);
     }
 
-    await writeConfigAtomic({
-        configPath,
-        original,
-        content: currentConfigContent + newBlock,
-        changedNames: [remoteName],
-        expect: { present: [remoteName] },
-        runRclone,
-        fsImpl: fs
+    const note = await changeConfig(configPath, async () => {
+        // obscure: the typed secrets are plain text; rclone obscures its password options.
+        const result = await rcCall(configPath, 'config/create', { name: remoteName, type: pluginName, parameters, opt: { obscure: true, nonInteractive: true } });
+        try {
+            checkConfigResult(result, `create '${remoteName}'`);
+            if ((await getRemoteParams(configPath, remoteName)).type !== pluginName) {
+                throw new AppError('CONFIG_VERIFY_FAILED', `rclone accepted '${remoteName}' but it is not in the config when read back`);
+            }
+        } catch (e) {
+            // Never leave a half-made remote behind; the remote did not exist before.
+            const undone = await rcCall(configPath, 'config/delete', { name: remoteName }).then(() => null, undo => undo);
+            if (undone) throw amend(e, `${e.detail || e.message}; removing the incomplete '${remoteName}' also failed: ${undone.message}`);
+            throw e;
+        }
     });
     createdThisSession.add(remoteName);
 
-    return { success: true, message: `Successfully added remote '${remoteName}'` };
+    return { success: true, message: withNote(`Successfully added remote '${remoteName}'`, note) };
 });
 
-handleLocked('update_remote_with_plugin', { keys: ({ remoteName, config }) => ['config', `remote:${remoteName}`, `remote:${(config && config.remote_name) || remoteName}`], operation: 'editing', onBusy: 'throw' }, async (event, { remoteName, pluginName, config, configPathOpt }) => {
+handleLocked('update_remote_with_plugin', { keys: ({ remoteName, config }) => ['config', `remote:${remoteName}`, `remote:${(config && config.remote_name) || remoteName}`], operation: 'editing', onBusy: 'throw', record: ({ remoteName, config, configPathOpt }) => ({ ...recordRemote({ remoteName, configPathOpt }), newName: String((config && config.remote_name) || remoteName || '').trim() }) }, async (event, { remoteName, pluginName, config, configPathOpt }) => {
     const pluginData = loadPluginData(pluginName);
     const allFields = getPluginFields(pluginData);
-    const secretNames = getSecretFieldNames(pluginData);
+    const secretFields = getSecretFieldNames(pluginData);
+    assertConfigObject(config);
+    assertNoNewlines(config);
 
     const configPath = getRcloneConfigPath(configPathOpt);
-    if (!fs.existsSync(configPath)) throw new Error(`rclone.conf not found at ${configPath}`);
+    if (!fs.existsSync(configPath)) throw new AppError('CONFIG_MISSING', `rclone.conf not found at ${configPath}`);
 
-    const content = readConfigFile(configPath);
-    assertPlainConfig(content);
-    const lines = content.split('\n');
-    const sections = getConfigSections(content);
-    const target = sections.find(section => section.name === remoteName);
-    if (!target) throw new Error(`Remote '${remoteName}' not found in the config`);
-
-    // Preserve every existing key, including ones the form does not render
-    // (token, shell_type, md5sum_command, ...), in their original order.
-    const merged = {};
-    const order = [];
-    for (let i = target.start + 1; i < target.end; i++) {
-        const trimmed = lines[i].trim();
-        if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
-        const eq = trimmed.indexOf('=');
-        if (eq <= 0) continue;
-        const key = trimmed.slice(0, eq).trim();
-        const value = trimmed.slice(eq + 1).trim();
-        if (value === 'undefined') continue;
-        if (!(key in merged)) order.push(key);
-        merged[key] = value;
+    const current = await getRemoteParams(configPath, remoteName);
+    if (!remoteExists(current)) throw new AppError('REMOTE_NOT_FOUND', `Remote '${remoteName}' not found in the config`);
+    if (current.type !== pluginName) {
+        throw new AppError('TYPE_MISMATCH', `'${remoteName}' is a ${current.type} remote and cannot be edited as ${pluginName}`);
     }
 
     const newName = String(config.remote_name || remoteName).trim();
-    if (!newName) throw new Error('remote_name is required');
-    if (newName !== remoteName) {
+    const renaming = newName !== remoteName;
+    if (renaming) {
         validateRemoteName(newName);
-        if (sections.some(section => section.name === newName)) {
-            throw new Error(`Remote '${newName}' already exists in the config`);
+        if (remoteExists(await getRemoteParams(configPath, newName))) {
+            throw new AppError('REMOTE_EXISTS', `Remote '${newName}' already exists in the config`);
         }
-    }
-    assertNoNewlines(config);
-
-    const incoming = { ...config };
-    delete incoming.remote_name;
-    for (const key of Object.keys(incoming)) {
-        const value = incoming[key];
-        if (isUnsetValue(value)) {
-            // Empty secret fields mean "keep the stored value"; empty plain fields mean "clear it".
-            if (!secretNames.has(key)) delete merged[key];
-            continue;
-        }
-        merged[key] = String(value);
-    }
-    merged.type = pluginName;
-
-    // Drop keys that older plugin versions wrote under the wrong name.
-    for (const field of allFields) {
-        for (const legacyName of field.legacy_names || []) {
-            delete merged[legacyName];
-        }
+        await assertRenameAllowed(remoteName);
     }
 
-    // Only newly entered secrets are plaintext; the renderer omits unchanged ones.
-    for (const key of Object.keys(incoming)) {
-        const value = incoming[key];
-        if (!secretNames.has(key) || isUnsetValue(value)) continue;
+    const { set, clear } = planEdit(current, config, allFields, secretFields);
+    const final = { ...current, ...set };
+    for (const key of clear) delete final[key];
+    assertRequiredFields(allFields, final);
+
+    if (!renaming && clear.length === 0 && Object.keys(set).length === 0) {
+        return { success: true, message: `No changes to save for '${remoteName}'` };
+    }
+
+    const note = await changeConfig(configPath, async (backup) => {
+        if (!renaming && clear.length === 0) {
+            // Only the changed keys go to rclone, so a token refreshed meanwhile by a
+            // running mount is kept.
+            checkConfigResult(await rcCall(configPath, 'config/update', { name: remoteName, parameters: set, opt: { obscure: true, nonInteractive: true } }), `update '${remoteName}'`);
+            const after = await getRemoteParams(configPath, remoteName);
+            for (const [key, value] of Object.entries(set)) {
+                if (!(key in after) || (!secretFields.has(key) && after[key] !== value)) {
+                    throw new AppError('CONFIG_VERIFY_FAILED', `rclone accepted the change but '${key}' does not hold the new value when read back`);
+                }
+            }
+            return;
+        }
+
+        // Removing keys or renaming needs the complete parameter set in one save.
+        // Values are stored verbatim (noObscure): stored secrets are already obscured,
+        // new ones are obscured by rclone first when rclone keeps that option obscured.
+        const passwords = await passwordOptions(configPath, pluginName);
+        const parameters = { ...final };
+        delete parameters.type;
+        for (const [key, value] of Object.entries(set)) {
+            if (passwords.has(key)) parameters[key] = (await rcCall(configPath, 'core/obscure', { clear: value })).obscured;
+        }
+        const expected = { type: pluginName, ...parameters };
+        const undo = async (cause) => {
+            // Renaming: drop the new copy. Editing in place: put the old parameters back.
+            const step = renaming
+                ? rcCall(configPath, 'config/delete', { name: newName })
+                : rcCall(configPath, 'config/create', { name: remoteName, type: current.type, parameters: Object.fromEntries(Object.entries(current).filter(([key]) => key !== 'type')), opt: { noObscure: true, nonInteractive: true } });
+            const failed = await step.then(() => null, e => e);
+            if (failed) {
+                throw amend(cause, `${cause.detail || cause.message}; undoing it also failed (${failed.message}). Check '${remoteName}'${renaming ? ` and '${newName}'` : ''} in the config${backup ? `; a copy from before the change is in ${backup}` : ''}`);
+            }
+            throw cause;
+        };
+
         try {
-            const { stdout } = await execFilePromise('rclone', ['obscure', String(value)]);
-            merged[key] = stdout.trim();
+            checkConfigResult(await rcCall(configPath, 'config/create', { name: newName, type: pluginName, parameters, opt: { noObscure: true, nonInteractive: true } }), `save '${newName}'`);
+            if (!sameParams(await getRemoteParams(configPath, newName), expected)) {
+                throw new AppError('CONFIG_VERIFY_FAILED', `rclone accepted '${newName}' but its settings differ when read back`);
+            }
         } catch (e) {
-            throw new Error(`Failed to obscure ${key}: ${e.stderr || e.error?.message || e.message}`);
+            await undo(e);
         }
-    }
-
-    for (const field of allFields) {
-        if (field.required && isUnsetValue(merged[field.name])) {
-            throw new Error(`Required field '${field.name}' is missing`);
+        if (renaming) {
+            try {
+                await rcCall(configPath, 'config/delete', { name: remoteName });
+                if (remoteExists(await getRemoteParams(configPath, remoteName))) {
+                    throw new AppError('CONFIG_VERIFY_FAILED', `'${remoteName}' is still in the config after deleting it`);
+                }
+            } catch (e) {
+                // Deleting the new copy is only safe while the old one is certainly
+                // there. Gone: the rename completed. Unknown: keep both and say so.
+                const old = await getRemoteParams(configPath, remoteName).then(p => (remoteExists(p) ? 'present' : 'gone'), () => 'unknown');
+                if (old === 'present') await undo(amend(e, `Rename failed, '${remoteName}' is kept: ${e.detail || e.message}`));
+                if (old === 'unknown') {
+                    throw new AppError('RENAME_UNCERTAIN', `'${newName}' was saved, but whether '${remoteName}' was removed could not be checked (${e.detail || e.message}). Nothing else was deleted; refresh and remove the copy you do not want.${backup ? ` A copy from before the change is in ${backup}.` : ''}`);
+                }
+            }
         }
-    }
-
-    const keys = [];
-    for (const key of ['type', ...order]) {
-        if (key in merged && !keys.includes(key)) keys.push(key);
-    }
-    for (const key of Object.keys(merged)) {
-        if (!keys.includes(key)) keys.push(key);
-    }
-
-    const before = lines.slice(0, target.start);
-    const after = lines.slice(target.end);
-    while (before.length && before[before.length - 1].trim() === '') before.pop();
-    while (after.length && after[0].trim() === '') after.shift();
-
-    const block = [`[${newName}]`, ...keys.map(key => `${key} = ${merged[key]}`)];
-    const newContent = [...before, ...block, ...(after.length ? ['', ...after] : [])].join('\n') + '\n';
-    await writeConfigAtomic({
-        configPath,
-        original: content,
-        content: newContent,
-        changedNames: [remoteName, newName],
-        expect: { present: [newName], absent: newName !== remoteName ? [remoteName] : [] },
-        runRclone,
-        fsImpl: fs
     });
-    if (newName !== remoteName && createdThisSession.delete(remoteName)) createdThisSession.add(newName);
+    if (renaming && createdThisSession.delete(remoteName)) createdThisSession.add(newName);
 
-    return { success: true, message: `Remote '${newName}' updated successfully` };
+    return { success: true, message: withNote(`Remote '${newName}' updated successfully`, note) };
 });
 
-handleLocked('delete_remote', { keys: ({ remoteName }) => ['config', 'crontab', `remote:${remoteName}`], operation: 'deleting' }, async (event, { remoteName, configPathOpt, rollback = false, removeManualCron = [] }) => {
+handleLocked('delete_remote', { keys: ({ remoteName }) => ['config', 'crontab', `remote:${remoteName}`], operation: 'deleting', record: ({ remoteName, configPathOpt, rollback }) => ({ ...recordRemote({ remoteName, configPathOpt }), rollback: Boolean(rollback) }) }, async (event, { remoteName, configPathOpt, rollback = false, removeManualCron = [] }) => {
     const configPath = getRcloneConfigPath(configPathOpt);
     if (!fs.existsSync(configPath)) {
         return { success: false, code: 'CONFIG_MISSING', message: 'Config file not found' };
@@ -923,15 +1022,14 @@ handleLocked('delete_remote', { keys: ({ remoteName }) => ['config', 'crontab', 
         if (rollback && !createdThisSession.has(remoteName)) {
             throw new AppError('ROLLBACK_NOT_ALLOWED', `'${remoteName}' was not created in this session, so it is not removed automatically`);
         }
-        const content = readConfigFile(configPath);
-        assertPlainConfig(content);
         getMountDir(remoteName);
-        if (!getConfigSections(content).some(section => section.name === remoteName)) {
-            throw new Error(`Remote '${remoteName}' not found in the config`);
+        if (!remoteExists(await getRemoteParams(configPath, remoteName))) {
+            throw new AppError('REMOTE_NOT_FOUND', `Remote '${remoteName}' not found in the config`);
         }
 
         // Pre-flight: check every precondition before changing anything, so a
         // failure leaves the mount, the crontab and the config untouched.
+        await rcloneConfig.assertParsesOnDisk(configPath);
         const st = await getMountState(remoteName);
         if (rollback) {
             if (st.state !== 'unmounted') {
@@ -977,31 +1075,14 @@ handleLocked('delete_remote', { keys: ({ remoteName }) => ['config', 'crontab', 
             }
         }
 
-        const lines = content.split('\n');
-        const newLines = [];
-        let deleting = false;
-
-        for (const line of lines) {
-            const trimmed = line.trim();
-            if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
-                deleting = trimmed.slice(1, -1) === remoteName;
+        const note = await changeConfig(configPath, async () => {
+            await rcCall(configPath, 'config/delete', { name: remoteName });
+            if (remoteExists(await getRemoteParams(configPath, remoteName))) {
+                throw new AppError('CONFIG_VERIFY_FAILED', `rclone accepted the delete but '${remoteName}' is still in the config`);
             }
-            if (!deleting) {
-                newLines.push(line);
-            }
-        }
-
-        await writeConfigAtomic({
-            configPath,
-            original: content,
-            content: newLines.join('\n'),
-            changedNames: [remoteName],
-            expect: { absent: [remoteName] },
-            runRclone,
-            fsImpl: fs
         });
         createdThisSession.delete(remoteName);
-        return { success: true, message: `Deleted remote ${remoteName}${warning ? `. Warning: ${warning}` : ''}` };
+        return { success: true, message: withNote(`Deleted remote ${remoteName}${warning ? `. Warning: ${warning}` : ''}`, note) };
     } catch (e) {
         return { success: false, code: e.code || 'DELETE_FAILED', message: `Failed to delete remote: ${e.detail || e.message}` };
     }
@@ -1025,31 +1106,31 @@ ipcMain.handle('select_file', async () => {
 
 ipcMain.handle('get_remote_config', async (event, { remoteName, configPathOpt }) => {
     const configPath = getRcloneConfigPath(configPathOpt);
-    if (!fs.existsSync(configPath)) throw new Error(`rclone.conf not found`);
+    if (!fs.existsSync(configPath)) throw new AppError('CONFIG_MISSING', `rclone.conf not found at ${configPath}`);
 
-    const content = readConfigFile(configPath);
-    assertPlainConfig(content);
-    const lines = content.split('\n');
-    let inSection = false;
+    const params = await getRemoteParams(configPath, remoteName);
+    if (!remoteExists(params)) throw new AppError('REMOTE_NOT_FOUND', `Remote '${remoteName}' not found in config`);
+    // Only the fields the form shows go to the renderer, and never a stored secret:
+    // password fields stay empty in the form, meaning "keep".
+    const pluginData = loadPluginData(params.type);
+    const secret = getSecretFieldNames(pluginData);
+    const shown = new Set(getPluginFields(pluginData).flatMap(field => [field.name, ...(field.legacy_names || [])]));
     const result = {};
-
-    for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
-            const section = trimmed.slice(1, -1);
-            if (inSection && section !== remoteName) break;
-            inSection = section === remoteName;
-        } else if (inSection) {
-            const parts = trimmed.split('=');
-            if (parts.length > 1) {
-                const key = parts[0].trim();
-                const value = parts.slice(1).join('=').trim();
-                if (value === 'undefined') continue;
-                result[key] = value;
-            }
-        }
+    for (const [key, value] of Object.entries(params)) {
+        if (key === 'type' || (shown.has(key) && !secret.has(key) && value !== 'undefined')) result[key] = value;
     }
     return result;
+});
+
+// Unlocks an encrypted config for this session. The password reaches rclone only
+// through the environment of its processes; it is never written anywhere.
+handleLocked('unlock_config', { keys: () => ['config'], operation: 'unlocking the config' }, async (event, { configPathOpt, password }) => {
+    try {
+        await rcloneConfig.unlock(getRcloneConfigPath(configPathOpt), password);
+        return { success: true, message: 'Config unlocked for this session' };
+    } catch (e) {
+        return failureFrom(e);
+    }
 });
 
 // --- Legacy Mount and Cron Handlers ---
@@ -1079,7 +1160,9 @@ function legacyRcloneMounts(entries) {
         .filter(entry => entry.fsType === 'fuse.rclone');
 }
 
-ipcMain.handle('check_legacy_state', async () => {
+ipcMain.handle('check_legacy_state', () => legacyState());
+
+async function legacyState() {
     // Mounts and crontab are checked independently: one failing never hides the other.
     let mounts = [];
     let mountDetails = [];
@@ -1103,7 +1186,7 @@ ipcMain.handle('check_legacy_state', async () => {
     }
 
     return { mounts, mountDetails, legacyCrons, mountsError, cronNote };
-});
+}
 
 // Removes only the exact lines the user ticked in the dialog, and only if they are
 // still legacy entries. Nothing is removed that was not individually selected.
@@ -1170,4 +1253,304 @@ handleLocked('unmount_legacy_mounts', { keys: () => ['legacy-mounts'], operation
     }
     const count = results.filter(r => r.ok).length;
     return { success: count === paths.length, count, results };
+});
+
+// --- Health check and reconciliation (issue #10) ---
+// Every check is read-only and isolated: one that fails is reported as unknown and
+// never hides the others. Each fix is a separate, confirmed action that re-checks
+// its preconditions and only touches the exact items the user selected.
+
+function managedRoot() {
+    return path.join(getRuntimeDir(), 'rclone-mounts');
+}
+
+function findOnPath(tool) {
+    return (process.env.PATH || '').split(path.delimiter).some(dir => {
+        if (!dir) return false;
+        try {
+            fs.accessSync(path.join(dir, tool), fs.constants.X_OK);
+            return true;
+        } catch {
+            return false; // not in this directory
+        }
+    });
+}
+
+// Remote names in the config, or null with the reason when they are unknown. A
+// missing config counts as unknown too: it may be a typo or an unmounted disk, and
+// "no remotes" would make every auto-mount line look like an orphan.
+async function readRemoteNames(configPath) {
+    if (!fs.existsSync(configPath)) return { names: null, state: 'missing', message: `${configPath} does not exist` };
+    try {
+        const dump = await rcCall(configPath, 'config/dump', {});
+        await rcloneConfig.assertParsesOnDisk(configPath);
+        return { names: Object.keys(dump || {}), state: 'ok' };
+    } catch (e) {
+        const locked = e.code === 'CONFIG_ENCRYPTED' || e.code === 'CONFIG_LOCKED';
+        const state = locked ? 'locked' : e.code === 'CONFIG_INVALID' ? 'invalid' : 'error';
+        return { names: null, state, message: e.detail || e.message };
+    }
+}
+
+// Directories directly under the managed root that belong to no remote.
+function findOrphanDirs(remotes, table) {
+    const root = managedRoot();
+    let entries;
+    try {
+        entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch (e) {
+        if (e.code === 'ENOENT') return { empty: [], nonEmpty: [] };
+        return { error: `Cannot read ${root}: ${e.message}` };
+    }
+    const mounted = new Set((table.entries || []).map(entry => entry.mountPoint));
+    const empty = [];
+    const nonEmpty = [];
+    for (const entry of entries) {
+        if (!entry.isDirectory() || remotes.includes(entry.name)) continue;
+        const full = path.join(root, entry.name);
+        if (mounted.has(mountinfo.canonicalizeMountPoint(full, fs))) {
+            nonEmpty.push(`${full} (something is mounted here)`);
+            continue;
+        }
+        try {
+            (fs.readdirSync(full).length ? nonEmpty : empty).push(full);
+        } catch (e) {
+            nonEmpty.push(`${full} (${e.message})`);
+        }
+    }
+    return { empty, nonEmpty };
+}
+
+// Whether a managed line mounts from the config that is selected now. Lines of
+// another config file are never offered for removal.
+function lineUsesConfig(line, configPath) {
+    const lineConfig = managedConfigOf(line);
+    if (lineConfig === undefined) return false;
+    if (lineConfig === null) return configPath === getRcloneConfigPath(null);
+    return getRcloneConfigPath(lineConfig) === configPath;
+}
+
+function isOrphanManagedLine(line, remotes, configPath) {
+    const remote = managedRemoteOf(line);
+    return remote !== null && lineUsesConfig(line, configPath) && !remotes.includes(remote);
+}
+
+function cronFacts(cron, remotes, configPath) {
+    if (cron.status === 'unavailable') return { status: 'unavailable', problem: cronProblem(cron) };
+    if (cron.status !== 'ok' && cron.status !== 'empty') return { status: 'error', problem: cronProblem(cron) };
+    if (remotes === null) return { status: 'ok', orphanManaged: [], otherConfig: [], unattributed: [] };
+    const lines = (cron.content || '').split('\n');
+    return {
+        status: 'ok',
+        orphanManaged: lines.filter(line => isOrphanManagedLine(line, remotes, configPath)).map(line => ({ line, remote: managedRemoteOf(line) })),
+        otherConfig: lines.filter(line => managedRemoteOf(line) !== null && !lineUsesConfig(line, configPath)),
+        unattributed: lines.filter(line => managedRemoteOf(line) === null && looksLikeRcloneMount(line) && !isLegacyCronLine(line) &&
+            !remotes.some(remote => classifyCronLine(line, remote) === 'manual'))
+    };
+}
+
+// The present state of what an interrupted operation touched.
+async function interruptedNow(entry, configPath, remotes, cron) {
+    if (entry.corrupt) return {};
+    if (entry.configPath && entry.configPath !== configPath) {
+        return { error: `recorded for another config file (${entry.configPath})` };
+    }
+    const now = {};
+    const names = [entry.remoteName, entry.newName].filter((name, i, all) => name && all.indexOf(name) === i);
+    if (remotes !== null && /remote_with_plugin|delete_remote/.test(entry.channel)) {
+        now.inConfig = Object.fromEntries(names.map(name => [name, remotes.includes(name)]));
+    }
+    if (entry.remoteName && remotes !== null && remotes.includes(entry.remoteName)) {
+        now.mount = MOUNT_LABELS[(await getMountState(entry.remoteName)).state];
+        if (cron.status === 'ok' || cron.status === 'empty') now.cron = CRON_LABELS[cronStateOf(cron.content, entry.remoteName)];
+    }
+    if (entry.channel === 'update_remote_with_plugin' && entry.newName && entry.newName !== entry.remoteName &&
+        remotes !== null && remotes.includes(entry.remoteName) && remotes.includes(entry.newName)) {
+        const [oldParams, newParams] = await Promise.all([getRemoteParams(configPath, entry.remoteName), getRemoteParams(configPath, entry.newName)]);
+        now.renamePending = sameParams(oldParams, newParams);
+    }
+    return now;
+}
+
+async function healthFacts(configPath) {
+    const facts = { unknown: [], leftovers: startupLeftovers };
+    const isolated = async (id, title, fn) => {
+        try {
+            return await fn();
+        } catch (e) {
+            facts.unknown.push({ id, title, message: e.detail || e.message });
+            return undefined;
+        }
+    };
+
+    facts.rclone = await rcloneConfig.checkVersion().then(
+        version => ({ status: 'ok', version }),
+        e => ({ status: 'error', code: e.code, message: e.detail || e.message })
+    );
+    facts.mountTools = { found: ['fusermount3', 'fusermount'].filter(findOnPath) };
+
+    const config = { path: configPath, permissions: null };
+    try {
+        const st = fs.statSync(configPath);
+        config.permissions = { mode: st.mode, owned: st.uid === os.userInfo().uid };
+    } catch (e) {
+        if (e.code !== 'ENOENT') facts.unknown.push({ id: 'config-stat', title: 'Config permissions unknown', message: e.message });
+    }
+    let remotes = null;
+    if (facts.rclone.status === 'ok') {
+        const read = await readRemoteNames(configPath);
+        remotes = read.names;
+        config.state = read.state;
+        config.message = read.message;
+    }
+    config.plainBackup = await isolated('backup', 'The config backup could not be checked', () => plainBackupBesideEncrypted(configPath)) || null;
+    facts.config = config;
+
+    const table = await loadMountTable();
+    if (remotes !== null) {
+        facts.mounts = table.error
+            ? { error: `Cannot read the system mount table: ${table.error.message}` }
+            : await Promise.all(remotes.map(async remote => ({ remote, ...(await getMountState(remote, table)) })));
+        facts.orphanDirs = table.error ? { error: `Cannot read the system mount table: ${table.error.message}` } : findOrphanDirs(remotes, table);
+    }
+
+    const cron = await crontab.read();
+    facts.cron = cronFacts(cron, remotes, configPath);
+    facts.legacy = await isolated('legacy', 'Legacy setup could not be checked', async () => {
+        const state = await legacyState();
+        return { mounts: state.mounts, crons: state.legacyCrons };
+    });
+    facts.interrupted = (await isolated('interrupted', 'Interrupted operations could not be checked', async () => {
+        const found = journal.interrupted();
+        return Promise.all(found.map(async entry => ({ entry, now: await interruptedNow(entry, configPath, remotes, cron).catch(e => ({ error: e.message })) })));
+    })) || [];
+    return facts;
+}
+
+// The backup path when the config is encrypted but its backup copy is not (it was
+// taken before the user encrypted the config), else null.
+function plainBackupBesideEncrypted(configPath) {
+    if (!rcloneConfig.isEncrypted(configPath)) return null;
+    const backup = fs.realpathSync(configPath) + BACKUP_SUFFIX;
+    let content;
+    try {
+        content = fs.readFileSync(backup, 'utf8');
+    } catch (e) {
+        if (e.code === 'ENOENT') return null;
+        throw e;
+    }
+    return detectConfigFormat(content) === 'plain' ? backup : null;
+}
+
+handleLocked('delete_config_backup', { keys: () => ['config'], operation: 'deleting the config backup' }, async (event, { configPathOpt } = {}) => {
+    try {
+        const backup = plainBackupBesideEncrypted(getRcloneConfigPath(configPathOpt));
+        if (!backup) throw new AppError('NOT_FOUND', 'There is no unencrypted backup beside an encrypted config any more');
+        fs.unlinkSync(backup);
+        return { success: true, message: `Deleted ${backup}` };
+    } catch (e) {
+        return failureFrom(e);
+    }
+});
+
+ipcMain.handle('get_health', async (event, { configPathOpt } = {}) => buildHealthReport(await healthFacts(getRcloneConfigPath(configPathOpt))));
+
+// Removes only empty directories directly under the managed root that belong to no
+// remote and have nothing mounted on them, re-checked one by one.
+handleLocked('remove_orphan_dirs', { keys: () => ['config', 'mount-dirs'], operation: 'removing empty mount directories' }, async (event, { paths, configPathOpt } = {}) => {
+    if (!Array.isArray(paths) || paths.length === 0 || paths.some(p => typeof p !== 'string')) {
+        return { success: false, code: 'INVALID_ARGUMENT', message: 'Select the directories to remove', results: [] };
+    }
+    const { names, message } = await readRemoteNames(getRcloneConfigPath(configPathOpt));
+    if (names === null) return { success: false, code: 'CONFIG_UNREADABLE', message: `The remotes are unknown, so nothing was removed: ${message}`, results: [] };
+    const table = await loadMountTable();
+    if (table.error) return { success: false, code: 'MOUNT_UNKNOWN', message: `Cannot read the system mount table: ${table.error.message}`, results: [] };
+    const mounted = new Set(table.entries.map(entry => entry.mountPoint));
+    const results = paths.map(p => {
+        const name = path.basename(p);
+        if (path.dirname(p) !== managedRoot() || !name || name === '.' || name === '..') return { path: p, ok: false, error: 'not directly under the managed mount directory' };
+        if (names.includes(name)) return { path: p, ok: false, error: `belongs to the remote ${name}` };
+        if (mounted.has(mountinfo.canonicalizeMountPoint(p, fs))) return { path: p, ok: false, error: 'something is mounted here' };
+        try {
+            fs.rmdirSync(p); // non-recursive: a directory with content stays
+            return { path: p, ok: true };
+        } catch (e) {
+            return { path: p, ok: false, error: e.code === 'ENOENT' ? 'already gone' : e.message };
+        }
+    });
+    return { success: results.every(r => r.ok), results, message: `${results.filter(r => r.ok).length} of ${results.length} directories removed` };
+});
+
+// Removes the selected de_rclone auto-mount lines of remotes that no longer exist.
+handleLocked('remove_orphan_cron', { keys: () => ['crontab', 'config'], operation: 'removing auto-mount entries' }, async (event, { lines, configPathOpt } = {}) => {
+    try {
+        if (!Array.isArray(lines) || lines.length === 0 || lines.some(line => typeof line !== 'string')) {
+            throw new AppError('INVALID_ARGUMENT', 'Select the entries to remove');
+        }
+        const configPath = getRcloneConfigPath(configPathOpt);
+        const { names, message } = await readRemoteNames(configPath);
+        if (names === null) throw new AppError('CONFIG_UNREADABLE', `The remotes are unknown, so nothing was removed: ${message}`);
+        const outcome = await crontab.edit(content => {
+            const present = content.split('\n');
+            if (lines.some(line => !present.includes(line) || !isOrphanManagedLine(line, names, configPath))) {
+                throw new AppError('CRON_LINE_NOT_ELIGIBLE', 'A selected line is no longer an auto-mount entry of a missing remote; nothing was changed. Refresh and retry.');
+            }
+            return removeLines(content, lines);
+        });
+        if (outcome.outcome !== 'written') throw cronEditError(outcome, 'remove the auto-mount entries');
+        const after = outcome.after.content.split('\n');
+        if (lines.some(line => after.includes(line))) {
+            throw new AppError('CRON_VERIFY_FAILED', 'crontab accepted the change but an entry is still present when read back');
+        }
+        return { success: true, count: lines.length, message: `Removed ${lines.length} auto-mount entr${lines.length === 1 ? 'y' : 'ies'}` };
+    } catch (e) {
+        return failureFrom(e);
+    }
+});
+
+handleLocked('fix_config_permissions', { keys: () => ['config'], operation: 'changing config permissions' }, async (event, { configPathOpt } = {}) => {
+    const result = restrictPermissions(getRcloneConfigPath(configPathOpt), fs, os.userInfo().uid);
+    if (result.changed) return { success: true, message: result.message };
+    if (result.warning) return { success: false, code: 'CONFIG_PERMISSIONS', message: result.warning };
+    return { success: true, message: 'The config is already readable only by you.' };
+});
+
+function interruptedEntryKeys({ id }) {
+    const entry = journal.interrupted().find(e => e.id === id);
+    return ['config', 'crontab', 'journal', ...(entry ? [entry.remoteName, entry.newName].filter(Boolean).map(name => `remote:${name}`) : [])];
+}
+
+// Settles an interrupted operation: forget it, or finish/undo an interrupted rename
+// when both names still exist with identical settings.
+handleLocked('resolve_interrupted', { keys: interruptedEntryKeys, operation: 'settling an interrupted operation' }, async (event, { id, action, configPathOpt } = {}) => {
+    try {
+        const entry = journal.interrupted().find(e => e.id === id);
+        if (!entry) throw new AppError('NOT_FOUND', 'That interrupted operation is no longer pending');
+        if (action === 'dismiss') {
+            journal.dismiss(id);
+            return { success: true, message: 'Dismissed' };
+        }
+        if (action !== 'finish_rename' && action !== 'undo_rename') throw new AppError('INVALID_ARGUMENT', `Unknown action ${action}`);
+        const configPath = getRcloneConfigPath(configPathOpt);
+        if (entry.channel !== 'update_remote_with_plugin' || !entry.newName || entry.newName === entry.remoteName || entry.configPath !== configPath) {
+            throw new AppError('INVALID_ARGUMENT', 'This interrupted operation is not a rename in the current config');
+        }
+        const [oldParams, newParams] = await Promise.all([getRemoteParams(configPath, entry.remoteName), getRemoteParams(configPath, entry.newName)]);
+        if (!remoteExists(oldParams) || !remoteExists(newParams) || !sameParams(oldParams, newParams)) {
+            throw new AppError('RENAME_STATE_CHANGED', `${entry.remoteName} and ${entry.newName} no longer both exist with the same settings; nothing was changed.`);
+        }
+        const doomed = action === 'finish_rename' ? entry.remoteName : entry.newName;
+        await assertRenameAllowed(doomed);
+        const note = await changeConfig(configPath, async () => {
+            await rcCall(configPath, 'config/delete', { name: doomed });
+            if (remoteExists(await getRemoteParams(configPath, doomed))) {
+                throw new AppError('CONFIG_VERIFY_FAILED', `rclone accepted the delete but '${doomed}' is still in the config`);
+            }
+        });
+        journal.dismiss(id);
+        const kept = action === 'finish_rename' ? entry.newName : entry.remoteName;
+        return { success: true, message: withNote(`Kept ${kept} and removed the duplicate ${doomed}`, note) };
+    } catch (e) {
+        return failureFrom(e);
+    }
 });

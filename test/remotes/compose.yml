@@ -1,0 +1,48 @@
+# Real servers for every remote type de_rclone can add (test/remotes/remotes.test.cjs).
+# Independent implementations, not rclone talking to itself. Ports bind to 127.0.0.1
+# only, on uncommon ports (39xxx) to avoid clashing with other services; credentials are throwaway test values. Images are pinned by digest.
+#
+#   docker compose -f test/remotes/compose.yml up -d
+#   DE_RCLONE_REMOTES=1 node --test test/remotes/*.test.cjs
+#   docker compose -f test/remotes/compose.yml down -v
+
+name: de-rclone-remotes
+
+services:
+  sftp:
+    image: atmoz/sftp@sha256:c5fb9e4beb8b7054a4c0b65c5e11df47cc20da95ad6002e88aecff62bab06372 # alpine
+    command: tester:secret:1001:1001:upload
+    ports: ["127.0.0.1:39022:22"]
+
+  ftp:
+    image: delfer/alpine-ftp-server@sha256:b27013e7436cea343826ba7edb77aa3a8b2d22df14e366b82d10a3b0b5ecc880
+    environment:
+      USERS: "tester|secret|/home/tester|1001"
+      ADDRESS: 127.0.0.1
+      MIN_PORT: "39100"
+      MAX_PORT: "39110"
+    ports: ["127.0.0.1:39021:21", "127.0.0.1:39100-39110:39100-39110"]
+
+  webdav:
+    image: bytemark/webdav@sha256:bcabbc024c511b9c63ed3345f88573e31d84c952ee493c9acb3fe345f4f80f57 # 2.4 (Apache mod_dav)
+    environment:
+      AUTH_TYPE: Basic
+      USERNAME: tester
+      PASSWORD: secret
+    ports: ["127.0.0.1:39080:80"]
+
+  s3:
+    # Versity S3 gateway (MinIO images are no longer publicly pullable).
+    image: versity/versitygw@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
+    command: ["--access", "tester", "--secret", "secret-key-for-tests", "posix", "/tmp"]
+    ports: ["127.0.0.1:39070:7070"]
+
+  smb:
+    image: dperson/samba@sha256:66088b78a19810dd1457a8f39340e95e663c728083efa5fe7dc0d40b2478e869
+    command: ["-p", "-u", "tester;secret", "-s", "share;/share;yes;no;no;tester"]
+    ports: ["127.0.0.1:39445:445"]
+
+  azureblob:
+    image: mcr.microsoft.com/azure-storage/azurite@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
+    command: ["azurite-blob", "--blobHost", "0.0.0.0", "--skipApiVersionCheck", "--loose"]
+    ports: ["127.0.0.1:39000:10000"]

@@ -172,11 +172,18 @@ newer must be on `PATH`; without it those tests are skipped). Every test runs in
 its own temporary directory and refuses to write anywhere else. Further checks:
 
 - `npm run test:fuse`: real FUSE mounts (needs `/dev/fuse`, `fuse3`, rclone).
+- `npm run test:remotes`: starts a real server for every remote type in Docker
+  (OpenSSH SFTP, vsftpd FTP, Apache WebDAV, Versity S3 gateway, Samba, Azurite;
+  see `test/remotes/compose.yml`) and, for each, adds the remote with the same
+  values the Add Remote form sends, runs the connection test and latency check,
+  transfers a file, checks that a wrong password fails, renames and deletes it.
+  With `DE_RCLONE_REAL_FUSE=1` it also mounts each remote and reads the file.
 - `npm run mutation`: applies known-bad changes to the safety guards and fails if
   any of them goes unnoticed by the tests.
 
 CI runs on every pull request: tests on the oldest supported (1.61.0) and a
-current rclone, the mutation check, real FUSE mounts, the AppImage build,
+current rclone, the mutation check, real FUSE mounts, every remote type against
+a real server, the AppImage build,
 CodeQL and dependency review (plus actionlint when workflows change).
 
 Build an AppImage without publishing a release:

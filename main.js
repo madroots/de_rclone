@@ -511,7 +511,7 @@ ipcMain.handle('test_connection', async (event, { remoteName, configPathOpt, req
     } catch (e) {
         if (entry.cancelled) return { success: false, cancelled: true, message: 'Connection test cancelled' };
         const timedOut = e.error?.killed || e.error?.signal === 'SIGTERM';
-        const detail = (e.stderr || '').trim();
+        const detail = rcloneFailureText(e.stderr);
         return {
             success: false,
             message: timedOut
@@ -540,6 +540,18 @@ ipcMain.handle('cancel_test', async (event, { requestId }) => {
 // a rate-limited but healthy remote (Google Drive pacer backoff) into an error.
 const LATENCY_TIMEOUT_MS = 20000;
 const RCLONE_LOG_PREFIX_RE = /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2} [A-Z]+\s*: /;
+const RCLONE_QUIET_LINE_RE = /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2} (?:NOTICE|INFO|DEBUG)\s*: /;
+
+// The reason in rclone's stderr, as one short line: notices (e.g. the SFTP host-key
+// notice, "Failed to lsf with N errors") and response bodies (XML from Azure/S3,
+// separator rules) are dropped, timestamps and levels are stripped.
+function rcloneFailureText(stderr) {
+    const lines = String(stderr || '').split('\n').map(line => line.trim()).filter(Boolean);
+    const loud = lines.filter(line => !RCLONE_QUIET_LINE_RE.test(line) && !/^-{5,}$/.test(line) && !line.startsWith('<'));
+    // Only notices: the last one is the summary rclone ends with.
+    const reason = (loud.length ? loud : lines.slice(-1)).map(line => line.replace(RCLONE_LOG_PREFIX_RE, '')).join(' ');
+    return reason.length > 400 ? `${reason.slice(0, 400)}…` : reason;
+}
 ipcMain.handle('check_latency', async (event, { remoteName, configPathOpt }) => {
     const configPath = getRcloneConfigPath(configPathOpt);
     const args = ['lsf', `${remoteName}:`, '--max-depth', '1'];
@@ -574,8 +586,7 @@ ipcMain.handle('check_latency', async (event, { remoteName, configPathOpt }) => 
             } else if (code === 0) {
                 resolve({ success: true, latency: Date.now() - start });
             } else {
-                const lines = stderr.trim().split('\n').filter(Boolean);
-                const error = (lines[lines.length - 1] || `rclone exited with status ${code}`).replace(RCLONE_LOG_PREFIX_RE, '');
+                const error = rcloneFailureText(stderr) || `rclone exited with status ${code}`;
                 resolve({ success: false, timeout: /i\/o timeout|deadline exceeded/.test(error), error });
             }
         });

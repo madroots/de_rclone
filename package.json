@@ -16,7 +16,8 @@
     "test": "node --test test/*.test.cjs",
     "test:fuse": "DE_RCLONE_REAL_FUSE=1 node --test test/fuse/*.test.cjs",
     "mutation": "node scripts/mutation-check.cjs",
-    "release:gate": "node scripts/release-gate.cjs"
+    "release:gate": "node scripts/release-gate.cjs",
+    "test:remotes": "docker compose -f test/remotes/compose.yml up -d && DE_RCLONE_REMOTES=1 node --test test/remotes/*.test.cjs; status=$?; docker compose -f test/remotes/compose.yml down -v; exit $status"
   },
   "author": "madroots",
   "license": "MIT",
